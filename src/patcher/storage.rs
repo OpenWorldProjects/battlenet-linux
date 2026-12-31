@@ -534,6 +534,61 @@ mod tests {
         assert_ne!(&a[26..], &b[26..]);
         assert_eq!(le(&a, 16).unwrap(), 130);
     }
+    #[test]
+    fn shmem_name_uses_global_prefix_and_repairs_legacy_backslash_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "bnet-shmem-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let name = shmem_name(Path::new("/home/test/Games/Warcraft III"), "Data");
+        assert_eq!(name, "Global\\Z:/home/test/Games/Warcraft III/Data/data");
+        initialize(
+            &dir,
+            "Z:\\home\\test\\Games\\Warcraft III\\Data\\data\\index",
+            [1; 16],
+        )
+        .unwrap();
+        repair_shmem_path(&dir, &name).unwrap();
+        let bytes = fs::read(dir.join("shmem")).unwrap();
+        let stored = bytes[8..0x108].split(|&b| b == 0).next().unwrap();
+        assert_eq!(stored, name.as_bytes());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+pub fn shmem_name(root: &Path, data_dir: &str) -> String {
+    format!(
+        "Global\\Z:{}/{}/data",
+        root.to_string_lossy().replace('\\', "/"),
+        data_dir.trim_matches('/')
+    )
+}
+/// Repair CASC shmem paths written with legacy backslashes or a trailing `\index`.
+pub fn repair_shmem_path(directory: &Path, expected: &str) -> Result<()> {
+    let path = directory.join("shmem");
+    if !path.is_file() {
+        return Ok(());
+    }
+    if expected.len() + 1 > 256 {
+        return Err("The installation path is too long for CASC storage.".into());
+    }
+    let mut bytes = fs::read(&path).map_err(|e| format!("Cannot read CASC shmem: {e}"))?;
+    if bytes.len() < 0x150 || le(&bytes, 0)? != 4 {
+        return Ok(());
+    }
+    let current = bytes[8..0x108].split(|&b| b == 0).next().unwrap_or(&[]);
+    let valid = current.starts_with(b"Global\\")
+        && !current[7..].contains(&b'\\')
+        && !current.ends_with(b"index");
+    if valid {
+        return Ok(());
+    }
+    bytes[8..0x108].fill(0);
+    bytes[8..8 + expected.len()].copy_from_slice(expected.as_bytes());
+    atomic_write(&path, &bytes)
 }
 /// Create only missing bootstrap files for a newly claimed installation.
 pub fn initialize(directory: &Path, windows_path: &str, base: Key) -> Result<()> {
@@ -599,6 +654,8 @@ pub fn initialize(directory: &Path, windows_path: &str, base: Key) -> Result<()>
                 .copy_from_slice(&offset.to_be_bytes()[3..]);
         }
         atomic_write(&path, &bytes)?;
+    } else {
+        repair_shmem_path(directory, windows_path)?;
     }
     Ok(())
 }

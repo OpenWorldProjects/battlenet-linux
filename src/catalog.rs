@@ -265,6 +265,11 @@ pub fn profiles(template: &Game, saved: Vec<Game>) -> Vec<Game> {
                     }
                 });
             game.name = p.name.into();
+            if target_root(&game).is_err() {
+                let root = parent.join(p.folder);
+                game.install_dir = root.to_string_lossy().into();
+                game.executable = root.join(p.executable).to_string_lossy().into();
+            }
             if let Ok(root) = target_root(&game) {
                 let expected = root.join(p.executable);
                 if !Path::new(&game.executable).is_file() && expected.is_file() {

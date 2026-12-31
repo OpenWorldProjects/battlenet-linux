@@ -4,6 +4,69 @@ const LINE: Color32 = Color32::from_rgb(42, 45, 54);
 const WHITE: Color32 = Color32::from_rgb(239, 241, 246);
 const SUBTLE: Color32 = Color32::from_rgb(111, 117, 133);
 const ACCENT: Color32 = Color32::from_rgb(0, 144, 255);
+const GREEN: Color32 = Color32::from_rgb(102, 204, 138);
+pub(super) fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+fn progress_bar(p: &egui::Painter, rect: Rect, fraction: Option<f32>, time: f64) {
+    let radius = (rect.height() / 2.0).clamp(2.0, 4.0);
+    p.rect_filled(rect, radius, Color32::from_rgb(14, 17, 23));
+    p.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, Color32::from_rgb(46, 53, 68)),
+        StrokeKind::Inside,
+    );
+    let inner = rect.shrink(1.0);
+    if inner.width() <= 2.0 || inner.height() <= 1.0 {
+        return;
+    }
+    match fraction {
+        Some(f) => {
+            let fill_w = (inner.width() * f.clamp(0.0, 1.0)).max(if f > 0.0 { 4.0 } else { 0.0 });
+            if fill_w > 0.0 {
+                let fill = Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
+                p.rect_filled(fill, radius, ACCENT);
+                let sheen = Rect::from_min_size(
+                    inner.min,
+                    egui::vec2(fill_w, (inner.height() * 0.45).max(1.0)),
+                );
+                p.rect_filled(
+                    sheen,
+                    radius,
+                    Color32::from_rgba_unmultiplied(150, 215, 255, 60),
+                );
+            }
+        }
+        None => {
+            // Smooth indeterminate sweep while planning or locating files.
+            let span = (inner.width() * 0.28).clamp(32.0, 140.0);
+            let travel = inner.width() + span;
+            let phase = ((time * 0.55) % 1.0) as f32;
+            let left = (inner.left() - span + travel * phase).max(inner.left());
+            let right = (inner.left() + travel * phase).min(inner.right());
+            if right > left {
+                let fill = Rect::from_min_max(
+                    egui::pos2(left, inner.top()),
+                    egui::pos2(right, inner.bottom()),
+                );
+                p.rect_filled(fill, radius, ACCENT);
+            }
+        }
+    }
+}
 fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
 }
@@ -97,6 +160,18 @@ fn preferences(p: &egui::Painter, center: Pos2, color: Color32) {
         );
         p.circle_stroke(center + egui::vec2(knob, y), 3.0, stroke);
     }
+}
+fn refresh_icon(p: &egui::Painter, center: Pos2, color: Color32) {
+    // Clockwise refresh with a tangent arrowhead at the top right.
+    let stroke = Stroke::new(2.0, color);
+    let start = std::f32::consts::FRAC_PI_8;
+    let end = std::f32::consts::TAU - std::f32::consts::FRAC_PI_4;
+    let arc = (0..=32).map(|i| {
+        center + Vec2::angled(start + (end - start) * i as f32 / 32.0) * 8.0
+    }).collect();
+    p.add(egui::Shape::line(arc, stroke));
+    let tip = center + egui::vec2(6.5, -5.0);
+    p.add(egui::Shape::line(vec![tip - egui::vec2(5.5, 0.0), tip, tip - egui::vec2(0.0, 5.5)], stroke));
 }
 fn gear(p: &egui::Painter, center: Pos2, color: Color32) {
     p.circle_stroke(center, 7.0, Stroke::new(1.6, color));
@@ -251,11 +326,66 @@ impl Launcher {
             self.close_prompt = false;
         }
     }
+    fn history_controls(&mut self, ui: &mut egui::Ui, peer: &chat::Friend) {
+        let state = self.chat.history.get(&(peer.id.high, peer.id.low));
+        let loading = state.is_some_and(|state| state.loading);
+        let error = state.and_then(|state| state.error.clone());
+        let more = state.is_some_and(|state| state.loaded && state.continuation != 0);
+        if loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Loading conversation…")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+        } else if let Some(error) = error {
+            ui.label(
+                RichText::new(error)
+                    .size(11.0)
+                    .color(Color32::from_rgb(240, 145, 132)),
+            );
+            if ui
+                .add_enabled(self.chat.connected, egui::Button::new("Retry history"))
+                .clicked()
+            {
+                self.chat.request_history(peer.clone());
+            }
+        } else if more
+            && ui
+                .add_enabled(
+                    self.chat.connected,
+                    egui::Button::new("Load older messages"),
+                )
+                .clicked()
+        {
+            self.chat.request_history(peer.clone());
+        } else if state.is_some_and(|state| state.loaded)
+            && !self
+                .chat
+                .messages
+                .iter()
+                .any(|message| message.peer == peer.id)
+        {
+            ui.label(
+                RichText::new("No conversation history returned by Blizzard.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        }
+    }
     fn game_sidebar(&mut self, ui: &mut egui::Ui, rect: Rect) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_width(rect.width());
-            ui.label(RichText::new("FRIENDS").font(bold(12.0)).color(MUTED));
-            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Friends").font(bold(17.0)).color(WHITE));
+                let label = if self.chat.unread > 0 { format!("Chats · {}", self.chat.unread) } else { "Chats".into() };
+                if ui.button(label).clicked() {
+                    self.chat.open = true;
+                }
+            });
+            ui.add_space(9.0);
             ui.horizontal(|ui| {
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), Sense::hover());
                 ui.painter().circle_filled(
@@ -290,16 +420,15 @@ impl Launcher {
                                 self.chat.open = true;
                                 ui.close();
                             }
-                            if ui.button("Disconnect").clicked() {
-                                self.chat_paused = true;
-                                self.chat.disconnect();
+                            if ui.button(if self.chat.connected { "Disconnect" } else { "Cancel sign-in" }).clicked() {
+                                self.cancel_connection();
                                 ui.close();
                             }
                         });
                     } else if !self.chat.connected
                         && self.signed_in_this_session
                         && self.pending.is_none()
-                        && ui.small_button("Connect").clicked()
+                        && ui.small_button(if self.chat.error { "Retry" } else { "Connect" }).clicked()
                     {
                         if let Some(account) = self.account.clone() {
                             self.chat_paused = false;
@@ -347,10 +476,10 @@ impl Launcher {
                 );
                 ui.add_space(6.0);
             }
-            let list_height = if selected.is_some() {
+            let list_height = if selected.is_some() && !self.chat.open {
                 150.0
             } else {
-                (rect.bottom() - ui.cursor().top() - 100.0).max(90.0)
+                (rect.bottom() - ui.cursor().top() - 42.0).max(90.0)
             };
             egui::ScrollArea::vertical()
                 .id_salt("sidebar-contacts")
@@ -425,6 +554,9 @@ impl Launcher {
                         }
                     }
                 });
+            if !search.is_empty() && !self.chat.contacts.is_empty() && !self.chat.contacts.iter().any(|f| f.name.to_lowercase().contains(&search.to_lowercase())) {
+                ui.label(RichText::new("No matching friends.").color(MUTED));
+            }
             if self.chat.contacts.is_empty() {
                 ui.add_space(18.0);
                 ui.label(
@@ -456,7 +588,7 @@ impl Launcher {
                     .wrap(),
                 );
             }
-            if let Some(friend) = selected {
+            if let Some(friend) = selected.filter(|_| !self.chat.open) {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -472,10 +604,22 @@ impl Launcher {
                         }
                     });
                 });
+                self.history_controls(ui, &friend);
+                let older_pages = self
+                    .chat
+                    .history
+                    .get(&(friend.id.high, friend.id.low))
+                    .map(|state| state.older_pages)
+                    .unwrap_or(0);
                 let height = (rect.bottom() - ui.cursor().top() - 115.0).max(70.0);
                 egui::ScrollArea::vertical()
-                    .id_salt(("sidebar-messages", friend.id.high, friend.id.low))
-                    .stick_to_bottom(true)
+                    .id_salt((
+                        "sidebar-messages",
+                        friend.id.high,
+                        friend.id.low,
+                        older_pages,
+                    ))
+                    .stick_to_bottom(older_pages == 0)
                     .max_height(height)
                     .min_scrolled_height(height)
                     .show(ui, |ui| {
@@ -560,13 +704,6 @@ impl Launcher {
                     .clicked()
             {
                 self.login(ui.ctx());
-            }
-            let footer = Rect::from_min_size(
-                egui::pos2(rect.left(), rect.bottom() - 34.0),
-                egui::vec2(rect.width(), 34.0),
-            );
-            if action(ui, footer, "Chats and friends", false, true) {
-                self.chat.open = true;
             }
         });
     }
@@ -752,17 +889,18 @@ impl Launcher {
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui|{
                 let status=if self.chat.status.is_empty(){"Chat is disconnected"}else{&self.chat.status};ui.label(RichText::new(status).color(if self.chat.error{Color32::from_rgb(240,145,132)}else if self.chat.connected{Color32::from_rgb(107,194,153)}else{MUTED}));
-                if self.chat.connection.is_some(){if ui.button("Disconnect").clicked(){self.chat_paused = true; self.chat.disconnect();}}
-                else if ui.add_enabled(self.signed_in_this_session&&self.pending.is_none(),egui::Button::new("Connect").fill(BLUE)).clicked(){if let Some(account)=self.account.clone(){self.chat_paused=false;self.chat.status="Connecting…".into();self.chat.connection=Some(chat::Connection::start(self.game.region.clone(),account,ctx.clone()));}}
+                if self.chat.connection.is_some(){if ui.button(if self.chat.connected { "Disconnect" } else { "Cancel sign-in" }).clicked(){self.cancel_connection();}}
+                else if !self.chat.connected && ui.add_enabled(self.signed_in_this_session&&self.pending.is_none(),egui::Button::new("Connect").fill(BLUE)).clicked(){if let Some(account)=self.account.clone(){self.chat_paused=false;self.chat.status="Connecting…".into();self.chat.connection=Some(chat::Connection::start(self.game.region.clone(),account,ctx.clone()));}}
             });ui.add_space(8.0);ui.separator();ui.add_space(8.0);
             if self.account.is_none(){settings_note(ui,"Sign in to your Battle.net account to connect to chat.");}
             else if !self.chat.connected && self.chat.contacts.is_empty(){settings_note(ui,"Connect to load your contacts and receive messages. Blizzard may open a sign-in window to authorize chat. Chat history is kept in memory for this launcher session.");ui.add_space(16.0);}
             let height=(ui.available_height()-8.0).max(260.0);
             let conversation_width=(ui.available_width()-242.0).max(250.0);
             ui.horizontal_top(|ui|{
-                ui.vertical(|ui|{ui.set_width(210.0);ui.label(RichText::new("CONTACTS").size(11.0).color(MUTED));ui.add_space(10.0);
+                ui.vertical(|ui|{ui.set_width(210.0);ui.add_sized([210.0,32.0], egui::TextEdit::singleline(&mut self.contact_search).hint_text("Search friends").char_limit(80).vertical_align(egui::Align::Center));
+                    let query = self.contact_search.trim().to_lowercase();ui.add_space(10.0);
                     egui::ScrollArea::vertical().id_salt("chat-contacts").max_height(height-38.0).show(ui,|ui|{
-                        for friend in &self.chat.contacts {
+                        for friend in self.chat.contacts.iter().filter(|friend| friend.name.to_lowercase().contains(&query)) {
                             ui.horizontal(|ui| {
                                 let avatar = self.chat.avatars.get(&(friend.id.high, friend.id.low)).copied().unwrap_or(1);
                                 let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0,28.0), Sense::hover());
@@ -771,7 +909,11 @@ impl Launcher {
                                 if ui.add_sized([164.0,36.0],egui::Button::new(&friend.name).selected(selected)).clicked(){self.chat.selected=Some(friend.id);self.chat.unread=0;}
                             });
                         }
-                        if self.chat.connected&&self.chat.contacts.is_empty(){settings_note(ui,"No contacts were returned by Battle.net.");}
+                        if self.chat.connected && self.chat.contacts.is_empty() {
+                            settings_note(ui, if self.chat.friends_loaded { "No friends yet." } else { "Loading friends…" });
+                        } else if !query.is_empty() && !self.chat.contacts.iter().any(|friend| friend.name.to_lowercase().contains(&query)) {
+                            settings_note(ui, "No matching friends.");
+                        }
                     });
                 });ui.separator();
                 ui.vertical(|ui|{
@@ -779,12 +921,24 @@ impl Launcher {
                     let selected=self.chat.selected.and_then(|id|self.chat.contacts.iter().find(|f|f.id==id)).cloned();
                     if let Some(friend)=selected{
                         ui.label(RichText::new(&friend.name).font(bold(20.0)));ui.add_space(8.0);
-                        egui::ScrollArea::vertical().id_salt(("chat-messages",friend.id.high,friend.id.low)).stick_to_bottom(true).max_height(height-115.0).min_scrolled_height((height-115.0).max(100.0)).show(ui,|ui|{
-                            for message in self.chat.messages.iter().filter(|m|m.peer==friend.id){egui::Frame::new().fill(if message.outgoing{Color32::from_rgb(26,57,86)}else{PANEL}).inner_margin(10).corner_radius(5).show(ui,|ui|{ui.set_max_width(width-30.0);ui.label(RichText::new(if message.outgoing{"You"}else{&message.name}).size(11.0).color(MUTED));ui.add(egui::Label::new(&message.text).wrap());});ui.add_space(8.0);}
+                        self.history_controls(ui, &friend);
+                        let older_pages = self.chat.history.get(&(friend.id.high, friend.id.low)).map(|state| state.older_pages).unwrap_or(0);
+                        egui::ScrollArea::vertical().id_salt(("chat-messages",friend.id.high,friend.id.low,older_pages)).stick_to_bottom(older_pages == 0).max_height(height-115.0).min_scrolled_height((height-115.0).max(100.0)).show(ui,|ui|{
+                            for message in self.chat.messages.iter().filter(|m|m.peer==friend.id){
+                                let layout = if message.outgoing {
+                                    egui::Layout::right_to_left(egui::Align::Min)
+                                } else {
+                                    egui::Layout::left_to_right(egui::Align::Min)
+                                };
+                                ui.with_layout(layout, |ui| {
+                                    egui::Frame::new().fill(if message.outgoing{Color32::from_rgb(26,57,86)}else{PANEL}).inner_margin(10).corner_radius(5).show(ui,|ui|{ui.set_max_width(width*0.76);ui.label(RichText::new(if message.outgoing{"You"}else{&message.name}).size(11.0).color(MUTED));ui.add(egui::Label::new(&message.text).wrap());});
+                                });
+                                ui.add_space(8.0);
+                            }
                         });ui.add_space(12.0);
                         let enabled=self.chat.connected;
                         ui.add_enabled_ui(enabled,|ui|{ui.horizontal(|ui|{
-                            let message_align = if self.chat.draft.is_empty() { egui::Align::Center } else { egui::Align::Min };
+                            let message_align = egui::Align::Min;
                             let edit=ui.add_sized([(width-90.0).max(140.0),36.0],egui::TextEdit::singleline(&mut self.chat.draft).hint_text("Write a message…").horizontal_align(message_align).vertical_align(egui::Align::Center).char_limit(4096));
                             let send=ui.add_enabled(!self.chat.draft.trim().is_empty(),egui::Button::new("Send").fill(BLUE)).clicked() || edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
                             if send&&!self.chat.draft.trim().is_empty(){if self.chat.draft.len()>4096{self.chat.status="Message is too long (maximum 4096 UTF-8 bytes).".into();}else if let Some(connection)=&self.chat.connection{let body=self.chat.draft.clone();if connection.commands.send(chat::Command::Send(friend.clone(),body)).is_ok(){self.chat.draft.clear();self.chat.status="Sending message…".into();edit.request_focus();}else{self.chat.status="Chat connection closed.".into();}}}
@@ -876,7 +1030,7 @@ impl Launcher {
         if self.discovered.is_none() && self.pending.is_none() {
             self.discover();
         }
-        let locked = self.pending.is_some() || self.selected_running();
+        let locked = self.pending.is_some() || self.selected_running() || self.patching_selected();
         let response=egui::Modal::new(egui::Id::new("game-preferences"))
             .frame(settings_frame()).show(ctx,|ui|{
                 ui.set_width(780.0_f32.min(ctx.content_rect().width()-64.0));
@@ -892,8 +1046,10 @@ impl Launcher {
                         ui.add_enabled_ui(!locked,|ui|match page {
                             0=>{
                                 settings_section(ui,"Installation","Choose the game folder, region, and language.");
-                                settings_note(ui,catalog::access(&self.game.product_code).label());
-                                if catalog::access(&self.game.product_code).requires_access_options(){settings_note(ui,"Ownership is not verified. You need an existing license, eligible trial, or active game time to play.");}
+                                let owned = self.is_owned(&self.game.product_code);
+                                let installed = runner::install_root(&self.game).is_ok();
+                                settings_note(ui,if owned && !installed {"Owned on your Battle.net account · Ready to install"} else {catalog::access(&self.game.product_code).label()});
+                                if !owned && catalog::access(&self.game.product_code).requires_access_options(){settings_note(ui,"Ownership was not detected on your account yet. Press Refresh (F5) after purchasing, or install below if you already own access.");}
                                 let mut directory=catalog::target_root(&self.game).map(|p|p.to_string_lossy().into_owned()).unwrap_or_default();
                                 let(changed,browse)=path_field(ui,"Game folder",&mut directory,"/home/…/Games/…");
                                 if browse{self.choose_path(discovery::Pick::GameFolder);}
@@ -901,7 +1057,11 @@ impl Launcher {
                                     self.game.install_dir=directory.clone();self.game.executable=std::path::Path::new(&directory).join(product.executable).to_string_lossy().into();
                                     self.build_label=runner::installed_build(&self.game).map(|s|s.trim_start_matches("Base").into());self.next_version_check=Instant::now();
                                 }
-                                ui.horizontal_wrapped(|ui|{if ui.button("Locate using EXE…").clicked(){self.choose_path(discovery::Pick::GameExe);}if ui.button("Find installations").clicked(){self.discover();}});
+                                ui.horizontal_wrapped(|ui|{
+                                    if !installed && ui.add_enabled(self.active_patch.is_none(), egui::Button::new(RichText::new(if owned {"Install game"}else{catalog::access(&self.game.product_code).installation_label()}).strong().color(Color32::WHITE)).fill(BLUE)).clicked(){self.start_update();}
+                                    if ui.button("Locate using EXE…").clicked(){self.choose_path(discovery::Pick::GameExe);}
+                                    if ui.button("Find installations").clicked(){self.discover();}
+                                });
                                 let installs=self.discovered.as_ref().map(|d|d.installations.clone()).unwrap_or_default();
                                 if !installs.is_empty(){egui::ComboBox::from_id_salt("detected-games").width(ui.available_width()).selected_text(format!("Detected installations ({})",installs.len())).show_ui(ui,|ui|{for install in installs{if ui.selectable_label(false,install.root.display().to_string()).clicked(){self.settings_message=Some(discovery::apply(&mut self.game,discovery::Pick::GameFolder,&install.root).unwrap_or_else(|e|e));self.next_version_check=Instant::now();}}});}
                                 ui.add_space(12.0);
@@ -911,15 +1071,37 @@ impl Launcher {
                                     ui.vertical(|ui|{ui.label("Language");egui::ComboBox::from_id_salt("game-locale").width(150.0).selected_text(locale_name(&self.game.locale)).show_ui(ui,|ui|{for (code,label) in LOCALES {ui.selectable_value(&mut self.game.locale,(*code).into(),*label);}});});
                                 });
                                 ui.add_space(20.0);
-                                if ui.add_enabled(runner::install_root(&self.game).is_ok(),egui::Button::new("Open game folder")).clicked(){if let Ok(root)=runner::install_root(&self.game){if let Err(error)=runner::host_command("xdg-open").arg(root).spawn(){self.status=error.to_string();}}}
+                                ui.horizontal(|ui|{
+                                    if ui.add_enabled(installed,egui::Button::new("Open game folder")).clicked(){if let Ok(root)=runner::install_root(&self.game){if let Err(error)=runner::host_command("xdg-open").arg(root).spawn(){self.status=error.to_string();}}}
+                                    if ui.add_enabled(installed && self.active_patch.is_none(),egui::Button::new(RichText::new("Uninstall").color(Color32::from_rgb(245,148,136)))).clicked(){self.uninstall_prompt=Some(self.game.clone());}
+                                });
                                 ui.add_space(12.0);settings_note(ui,"Changing region does not change your account or download another game edition.");
                             }
                             1=>{
                                 settings_section(ui,"Game runtime","Use Wine, or an existing Proton installation with umu.");
+                                if self.game.product_code == "W3" {
+                                    ui.checkbox(&mut self.game.warcraft_borderless, "Borderless fullscreen");
+                                    ui.add_space(10.0);
+                                }
                                 let mut proton=runner::uses_proton(&self.game);
                                 ui.horizontal(|ui|{if ui.selectable_value(&mut proton,false,"Wine").changed(){self.game.runtime_kind="wine".into();}if ui.selectable_value(&mut proton,true,"Proton / umu").changed(){self.game.runtime_kind="proton".into();}if ui.small_button("Refresh").clicked(){self.discover();}});ui.add_space(12.0);
                                 let runners=self.discovered.as_ref().map(|d|d.runtimes.clone()).unwrap_or_default();
-                                egui::ComboBox::from_id_salt("detected-runtime").width(ui.available_width()).selected_text("Choose a detected runner…").show_ui(ui,|ui|{for runner in runners{if runner.proton!=proton{continue;}if ui.selectable_label(false,&runner.name).on_hover_text(runner.path.display().to_string()).clicked(){self.settings_message=Some(discovery::apply(&mut self.game,if proton{discovery::Pick::Proton}else{discovery::Pick::Wine},&runner.path).unwrap_or_else(|e|e));if self.game.umu.is_empty(){if let Some(umu)=self.discovered.as_ref().and_then(|d|d.umu.as_ref()){self.game.umu=umu.to_string_lossy().into();}}}}});ui.add_space(12.0);
+                                let current_runner = if proton {
+                                    std::path::Path::new(&self.game.proton)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("Choose a detected runner…")
+                                        .to_owned()
+                                } else {
+                                    std::path::Path::new(&self.game.runtime)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or("Choose a detected runner…")
+                                        .to_owned()
+                                };
+                                egui::ComboBox::from_id_salt("detected-runtime").width(ui.available_width()).selected_text(current_runner).show_ui(ui,|ui|{for runner in runners{if runner.proton!=proton{continue;}if ui.selectable_label(false,&runner.name).on_hover_text(runner.path.display().to_string()).clicked(){self.settings_message=Some(discovery::apply(&mut self.game,if proton{discovery::Pick::Proton}else{discovery::Pick::Wine},&runner.path).unwrap_or_else(|e|e));if self.game.umu.is_empty(){if let Some(umu)=self.discovered.as_ref().and_then(|d|d.umu.as_ref()){self.game.umu=umu.to_string_lossy().into();}}}}});ui.add_space(12.0);
                                 if !proton {let(_,browse)=path_field(ui,"Wine executable",&mut self.game.runtime,"wine");if browse{self.choose_path(discovery::Pick::Wine);}}
                                 let(_,browse)=path_field(ui,"Wine prefix",&mut self.game.prefix,"/home/…/Games/battlenet");if browse{self.choose_path(discovery::Pick::Prefix);}
                                 let prefixes=self.discovered.as_ref().map(|d|d.prefixes.clone()).unwrap_or_default();if !prefixes.is_empty(){egui::ComboBox::from_id_salt("detected-prefix").width(ui.available_width()).selected_text("Choose a detected prefix…").show_ui(ui,|ui|{for prefix in prefixes{if ui.selectable_label(false,prefix.display().to_string()).clicked(){self.game.prefix=prefix.to_string_lossy().into();}}});}
@@ -937,14 +1119,14 @@ impl Launcher {
                                 if let Some(error)=&self.version_error {ui.label(RichText::new(error).color(Color32::from_rgb(240,145,132)));}
                                 ui.add_space(16.0);
                                 if ui.button("Check for updates").clicked(){self.check_updates();}
-                                ui.add_space(12.0);if ui.add_enabled(runner::install_root(&self.game).is_ok(),egui::Button::new("Scan & Repair")).clicked(){self.start_patch(true);}
+                                ui.add_space(12.0);if ui.add_enabled(runner::install_root(&self.game).is_ok() && self.active_patch.is_none(),egui::Button::new("Scan & Repair")).clicked(){self.start_patch(true);}
                                 settings_note(ui,"Scan & Repair verifies game files against Blizzard’s latest build and downloads replacements. The game must be closed.");
                                 ui.add_space(16.0);settings_note(ui,"Updates wait until the game is closed. You can cancel a download before the new version is activated.");
                             }
                             _=>{
                                 settings_section(ui,"Game authorization","Your account stays signed in between launcher sessions.");
                                 settings_note(ui,"Refresh authorization if this game rejects a saved sign-in. Blizzard may ask you to confirm your account.");ui.add_space(16.0);
-                                if ui.add_enabled(self.account.is_some(),egui::Button::new("Refresh authorization")).clicked(){if let(Some(account),Some(helper))=(self.account.clone(),runner::login_helper()){let game=self.game.clone();self.job(move||Completed::Authorization(runner::refresh_game_authorization(&game,&account,&helper)));}}
+                                if ui.add_enabled(self.account.is_some() && self.pending.is_none() && !self.chat.authorizing,egui::Button::new("Refresh authorization")).clicked(){if let(Some(account),Some(helper))=(self.account.clone(),runner::login_helper()){let game=self.game.clone();self.job(move||Completed::Authorization(runner::refresh_game_authorization(&game,&account,&helper)));}}
                                 ui.add_space(24.0);
                                 egui::CollapsingHeader::new("Advanced diagnostics").show(ui,|ui|{
                                     settings_note(ui,"Checks local ticket storage. This does not prove the game server will accept the ticket.");
@@ -953,12 +1135,35 @@ impl Launcher {
                                 });
                             }
                         });
-                        if locked {ui.add_space(12.0);settings_note(ui,"Changes are paused while this game is running or an operation is in progress.");}
-                        if self.patch_can_cancel {if let Some(cancel)=&self.patch_cancel {if ui.button("Cancel update").clicked(){cancel.store(true,std::sync::atomic::Ordering::Relaxed);}}}
+                        if locked {ui.add_space(12.0);settings_note(ui,"Changes are paused while this game is running or installing.");}
+                        if self.patching_selected() {
+                            if let Some(patch) = &self.active_patch {
+                                let can_cancel = patch.can_cancel && !patch.cancelling;
+                                if can_cancel && ui.button("Cancel installation").clicked() {
+                                    self.cancel_patch();
+                                }
+                            }
+                        }
                         });
                     });
                 });
-                if self.patch_progress.is_some(){settings_note(ui,&self.status);if let Some(fraction)=self.patch_fraction{ui.add(egui::ProgressBar::new(fraction).show_percentage());}}
+                if self.patching_selected() {
+                    if let Some(patch) = &self.active_patch {
+                        ui.add_space(8.0);
+                        let detail = patch.detail_line();
+                        let frac = patch.fraction();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&detail).size(12.0).color(MUTED));
+                            if let Some(f) = frac {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(format!("{}%", (f * 100.0).round() as u32)).font(bold(12.0)).color(ACCENT));
+                                });
+                            }
+                        });
+                        let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), Sense::hover());
+                        progress_bar(ui.painter(), bar, frac, ui.input(|i| i.time));
+                    }
+                }
                 if let Some(message)=&self.settings_message{ui.add_space(8.0);settings_note(ui,message);}
                 settings_footer(ui,&mut self.settings);
             });
@@ -1003,23 +1208,50 @@ impl Launcher {
             .cloned()
             .unwrap_or_else(|| self.game.clone());
         let installed = runner::install_root(&current).is_ok();
+        let owned = self.is_owned(code);
+        let access = catalog::access(code);
+        let can_install = owned || !access.requires_access_options();
+        let patching_this = self
+            .active_patch
+            .as_ref()
+            .is_some_and(|p| p.game.product_code == code);
+        let top_label = if installed || patching_this {
+            "View game"
+        } else if can_install {
+            "Install game"
+        } else if matches!(
+            access,
+            catalog::Access::Subscription | catalog::Access::TrialWithSubscription
+        ) {
+            "Subscribe on Battle.net"
+        } else {
+            "Buy on Battle.net"
+        };
+        let top_enabled = installed || patching_this || !can_install || self.active_patch.is_none();
         if ui
-            .add_sized(
-                [220.0, 32.0],
-                egui::Button::new(if installed {
-                    "View game"
-                } else {
-                    catalog::access(code).installation_label()
-                })
-                .frame(false),
+            .add_enabled(
+                top_enabled,
+                egui::Button::new(top_label)
+                    .frame(false)
+                    .min_size(egui::vec2(220.0, 32.0)),
             )
             .clicked()
         {
             self.select_game(code);
             self.tab = 0;
-            if !installed {
-                self.settings = true;
+            if !installed && !patching_this {
+                if can_install {
+                    self.start_update();
+                } else {
+                    self.open_link(shop_link(code));
+                }
             }
+            ui.close();
+        }
+        if !installed && !patching_this && ui.button("Locate existing game…").clicked() {
+            self.select_game(code);
+            self.tab = 0;
+            self.choose_path(discovery::Pick::GameExe);
             ui.close();
         }
         if ui
@@ -1073,6 +1305,80 @@ impl Launcher {
             self.select_game(code);
             self.open_details();
             ui.close();
+        }
+        if installed {
+            ui.separator();
+            let can_uninstall = !patching_this && self.pending.is_none();
+            if ui
+                .add_enabled(
+                    can_uninstall,
+                    egui::Button::new(
+                        RichText::new("Uninstall game").color(Color32::from_rgb(245, 148, 136)),
+                    )
+                    .frame(false)
+                    .min_size(egui::vec2(220.0, 32.0)),
+                )
+                .clicked()
+            {
+                self.uninstall_prompt = Some(current);
+                ui.close();
+            }
+        }
+    }
+
+    pub(super) fn uninstall_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(game) = self.uninstall_prompt.clone() else {
+            return;
+        };
+        let folder = catalog::target_root(&game)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| game.install_dir.clone());
+        let mut cancel = false;
+        let mut confirm = false;
+        let response = egui::Modal::new(egui::Id::new("uninstall-confirm"))
+            .frame(settings_frame())
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    RichText::new(format!("Uninstall {}?", game.name))
+                        .font(bold(20.0))
+                        .color(WHITE),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("This will permanently delete the game installation folder:")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(&folder).monospace().size(12.0).color(WHITE));
+                ui.add_space(10.0);
+                settings_note(
+                    ui,
+                    "Your Wine prefix, Battle.net sign-in, and launcher settings will be kept.",
+                );
+                ui.add_space(18.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Uninstall").strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(185, 48, 48)),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.start_uninstall(game);
+        } else if cancel || response.should_close() {
+            self.uninstall_prompt = None;
         }
     }
 
@@ -1128,6 +1434,9 @@ impl Launcher {
                     self.login(ui.ctx());
                 }
                 ui.add_space(14.0);
+                if self.login_via_chat && ui.button("Cancel sign-in").clicked() {
+                    self.cancel_connection();
+                }
                 ui.label(
                     RichText::new("Complete sign-in securely in the Battle.net window.")
                         .size(12.0)
@@ -1175,7 +1484,7 @@ impl Launcher {
             b.min + egui::vec2(83.0, 22.0),
             b.min + egui::vec2(83.0, 48.0),
         );
-        for (i, title) in ["HOME", "GAMES", "SHOP"].iter().enumerate() {
+        for (i, title) in ["Home", "Library", "Shop"].iter().enumerate() {
             let rect = Rect::from_min_size(
                 b.min + egui::vec2(104.0 + i as f32 * 92.0, 11.0),
                 egui::vec2(80.0, 49.0),
@@ -1204,6 +1513,41 @@ impl Launcher {
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.tab = i;
             }
+        }
+        let refresh_shortcut = !self.settings
+            && !self.app_settings
+            && !self.close_prompt
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R))
+            });
+        let syncing = self.chat.refresh.started.is_some();
+        if refresh_shortcut && !syncing {
+            self.refresh_all(ui.ctx());
+        }
+        let refresh = Rect::from_min_size(
+            egui::pos2(split - 102.0, b.top() + 17.0),
+            egui::vec2(38.0, 38.0),
+        );
+        let refresh_response = ui
+            .interact(refresh, egui::Id::new("global-refresh"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if refresh_response.hovered() || syncing {
+            p.rect_filled(refresh, 8, PANEL);
+        }
+        if syncing {
+            egui::Spinner::new().size(18.0).color(ACCENT).paint_at(ui, Rect::from_center_size(refresh.center(), egui::vec2(18.0,18.0)));
+        } else {
+            refresh_icon(&p, refresh.center(), if refresh_response.hovered() { WHITE } else { MUTED });
+        }
+        if refresh_response.on_hover_text(if syncing {
+            "Refreshing Battle.net session and game licenses…"
+        } else {
+            "Refresh account, library and updates (F5)"
+        }).clicked() && !syncing {
+            self.refresh_all(ui.ctx());
+        }
+        if split - b.left() > 610.0 && syncing {
+            type_at(&p, egui::pos2(split - 207.0, b.top() + 29.0), "Refreshing…", 12.0, MUTED, false);
         }
         let config = Rect::from_min_size(
             egui::pos2(split - 58.0, b.top() + 17.0),
@@ -1323,38 +1667,33 @@ impl Launcher {
                 self.settings = false;
                 ui.close();
             }
+            if self.chat.connection.is_some() && !self.chat.connected {
+                if ui.button("Cancel sign-in").clicked() {
+                    self.cancel_connection();
+                    ui.close();
+                }
+            }
+            if self.account.is_some() && self.chat.connection.is_none() && self.pending.is_none() && self.session_check.is_none()
+                && ui.button("Sign in again").clicked()
+            {
+                self.login(ui.ctx());
+                ui.close();
+            }
             if self.account.is_some() {
                 if ui
                     .add_enabled(
-                        self.pending.is_none()
+                        self.chat.refresh.started.is_none() && self.pending.is_none()
                             && !self.login_via_chat
                             && !self.chat.authorizing
                             && (self.chat.connection.is_none() || self.chat.connected),
-                        egui::Button::new("Refresh session"),
+                        egui::Button::new("Refresh account & library"),
                     )
                     .on_hover_text(
-                        "Reconnect using saved credentials. This does not check game ownership.",
+                        "Renew the session, load licenses, scan local games, and check the selected game for updates.",
                     )
                     .clicked()
                 {
-                    if self.game.region == "CN" {
-                        self.login(ui.ctx());
-                    } else if let Some(account) = self.account.clone() {
-                        self.chat.connection.take();
-                        self.chat.connected = false;
-                        self.chat.friends_loaded = false;
-                        self.chat.verified_account = None;
-                        self.chat.last_renewed = None;
-                        self.chat_paused = false;
-                        self.next_chat_connect = Instant::now() + Duration::from_secs(30);
-                        self.chat.status = "Refreshing session…".into();
-                        self.chat.connection = Some(chat::Connection::start(
-                            self.game.region.clone(),
-                            account,
-                            ui.ctx().clone(),
-                        ));
-                        self.session_note.clear();
-                    }
+                    self.refresh_all(ui.ctx());
                     ui.close();
                 }
                 if ui
@@ -1380,112 +1719,129 @@ impl Launcher {
             }
             ui.separator();
             if ui.button("Quit launcher").clicked() {
-                if let Some(cancel) = &self.patch_cancel {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                self.cancel_patch();
                 self.force_quit = true;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 ui.close();
             }
         });
-        let rail = Rect::from_min_max(
-            b.min + egui::vec2(24.0, 83.0),
-            egui::pos2(split - 24.0, b.top() + 141.0),
-        );
-        p.rect_filled(rail, 4, PANEL);
-        let all = Rect::from_min_size(rail.min + egui::vec2(8.0, 8.0), egui::vec2(115.0, 42.0));
-        if ui
-            .interact(all, egui::Id::new("all-games"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            self.tab = 1;
-        }
-        for y in 0..2 {
-            for x in 0..2 {
-                p.rect_filled(
-                    Rect::from_min_size(
-                        all.min + egui::vec2(12.0 + x as f32 * 6.0, 15.0 + y as f32 * 6.0),
-                        egui::vec2(4.0, 4.0),
-                    ),
-                    0,
-                    MUTED,
-                );
+        if self.tab == 0 {
+            let rail = Rect::from_min_max(
+                b.min + egui::vec2(24.0, 83.0),
+                egui::pos2(split - 24.0, b.top() + 141.0),
+            );
+            p.rect_filled(rail, 4, PANEL);
+            let all = Rect::from_min_size(rail.min + egui::vec2(8.0, 8.0), egui::vec2(115.0, 42.0));
+            if ui
+                .interact(all, egui::Id::new("all-games"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                self.tab = 1;
+                self.library_filter = 0;
+                self.library_search.clear();
             }
-        }
-        type_at(
-            &p,
-            all.min + egui::vec2(34.0, 14.0),
-            "All games",
-            12.0,
-            MUTED,
-            true,
-        );
-        rule(
-            &p,
-            rail.min + egui::vec2(132.0, 15.0),
-            rail.min + egui::vec2(132.0, 43.0),
-        );
-        let favorites = Rect::from_min_max(
-            rail.min + egui::vec2(144.0, 7.0),
-            rail.max - egui::vec2(8.0, 7.0),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(favorites), |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("game-favorites")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for product in catalog::PRODUCTS
-                            .iter()
-                            .filter(|p| !matches!(p.code, "WoWC" | "WoWE" | "WoWA"))
-                        {
-                            let (rect, response) =
-                                ui.allocate_exact_size(egui::vec2(48.0, 44.0), Sense::click());
-                            let selected = self.game.product_code == product.code
-                                || product.code == "WoW"
-                                    && self.game.product_code.starts_with("WoW");
-                            let p = ui.painter();
-                            if selected || response.hovered() {
-                                p.rect_filled(rect, 5, Color32::from_rgb(43, 49, 61));
-                            }
-                            image(
-                                p,
-                                self.game_icon(product.code),
-                                Rect::from_center_size(rect.center(), egui::vec2(34.0, 34.0)),
-                            );
-                            if selected {
-                                p.line_segment(
-                                    [
-                                        rect.left_bottom() + egui::vec2(8.0, 0.0),
-                                        rect.right_bottom() - egui::vec2(8.0, 0.0),
-                                    ],
-                                    Stroke::new(2.0, ACCENT),
+            for y in 0..2 {
+                for x in 0..2 {
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            all.min + egui::vec2(12.0 + x as f32 * 6.0, 15.0 + y as f32 * 6.0),
+                            egui::vec2(4.0, 4.0),
+                        ),
+                        0,
+                        MUTED,
+                    );
+                }
+            }
+            type_at(
+                &p,
+                all.min + egui::vec2(34.0, 14.0),
+                "All games",
+                12.0,
+                MUTED,
+                true,
+            );
+            rule(
+                &p,
+                rail.min + egui::vec2(132.0, 15.0),
+                rail.min + egui::vec2(132.0, 43.0),
+            );
+            let favorites = Rect::from_min_max(
+                rail.min + egui::vec2(144.0, 7.0),
+                rail.max - egui::vec2(8.0, 7.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(favorites), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("game-favorites")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for product in catalog::PRODUCTS
+                                .iter()
+                                .filter(|p| !matches!(p.code, "WoWC" | "WoWE" | "WoWA"))
+                            {
+                                let (rect, response) =
+                                    ui.allocate_exact_size(egui::vec2(48.0, 44.0), Sense::click());
+                                let selected = self.game.product_code == product.code
+                                    || product.code == "WoW"
+                                        && self.game.product_code.starts_with("WoW");
+                                let p = ui.painter();
+                                if selected || response.hovered() {
+                                    p.rect_filled(rect, 5, Color32::from_rgb(43, 49, 61));
+                                }
+                                image(
+                                    p,
+                                    self.game_icon(product.code),
+                                    Rect::from_center_size(rect.center(), egui::vec2(34.0, 34.0)),
                                 );
+                                let installing_this = self
+                                    .active_patch
+                                    .as_ref()
+                                    .is_some_and(|ap| ap.game.product_code == product.code);
+                                if installing_this {
+                                    if let Some(ap) = &self.active_patch {
+                                        let bar = Rect::from_min_max(
+                                            rect.left_bottom() + egui::vec2(6.0, -4.0),
+                                            rect.right_bottom() - egui::vec2(6.0, 1.0),
+                                        );
+                                        progress_bar(p, bar, ap.fraction(), ui.input(|i| i.time));
+                                    }
+                                } else if selected {
+                                    p.line_segment(
+                                        [
+                                            rect.left_bottom() + egui::vec2(8.0, 0.0),
+                                            rect.right_bottom() - egui::vec2(8.0, 0.0),
+                                        ],
+                                        Stroke::new(2.0, ACCENT),
+                                    );
+                                }
+                                if response.clicked() {
+                                    self.select_game(product.code);
+                                    self.tab = 0;
+                                }
+                                response
+                                    .clone()
+                                    .on_hover_text(product.name)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                response.context_menu(|ui| self.game_menu(ui, product.code));
                             }
-                            if response.clicked() {
-                                self.select_game(product.code);
-                                self.tab = 0;
-                            }
-                            response
-                                .clone()
-                                .on_hover_text(product.name)
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            response.context_menu(|ui| self.game_menu(ui, product.code));
-                        }
+                        });
                     });
-                });
-        });
+            });
+        }
+        let show_bg_banner = self.active_patch.is_some() && !self.patching_selected();
+        let banner_h = if show_bg_banner { 40.0 } else { 0.0 };
         let body = Rect::from_min_max(
-            b.min + egui::vec2(24.0, 165.0),
-            egui::pos2(split - 24.0, b.bottom() - 117.0),
+            b.min + egui::vec2(24.0, if self.tab == 0 { 165.0 } else { 91.0 }),
+            egui::pos2(split - 24.0, b.bottom() - 117.0 - banner_h),
         );
         // Use the available desktop width; content chooses its own image height.
         // The social sidebar remains anchored to the right edge at every scale.
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-            ui.set_width(body.width());
+            ui.set_width((body.width() - 12.0).max(1.0));
             egui::ScrollArea::vertical()
+                .id_salt(("library-body", self.tab, self.library_filter, &self.library_search))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if self.tab == 0 && self.game.product_code == "S2" {
@@ -1537,57 +1893,159 @@ impl Launcher {
             egui::pos2(b.left(), b.bottom() - 101.0),
             egui::pos2(split, b.bottom()),
         );
+        if show_bg_banner {
+            let banner = Rect::from_min_max(
+                egui::pos2(b.left(), footer.top() - 40.0),
+                egui::pos2(split, footer.top()),
+            );
+            p.rect_filled(banner, 0, Color32::from_rgb(22, 31, 44));
+            rule(&p, banner.left_top(), banner.right_top());
+            let bg_info = self.active_patch.as_ref().map(|ap| {
+                (
+                    ap.game.product_code.clone(),
+                    ap.game.name.clone(),
+                    ap.detail_line(),
+                    ap.fraction(),
+                    ap.can_cancel && !ap.cancelling,
+                )
+            });
+            if let Some((code, name, detail, frac, can_cancel)) = bg_info {
+                let mut jump_to_patch = false;
+                let mut cancel_bg = false;
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(banner.shrink2(egui::vec2(24.0, 6.0))),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(22.0, 22.0), Sense::hover());
+                            image(ui.painter(), self.game_icon(&code), icon_rect);
+                            ui.label(RichText::new(&name).font(bold(12.0)).color(WHITE));
+                            ui.label(RichText::new(&detail).size(12.0).color(MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if can_cancel
+                                        && ui
+                                            .small_button("Cancel")
+                                            .on_hover_text("Cancel background installation")
+                                            .clicked()
+                                    {
+                                        cancel_bg = true;
+                                    }
+                                    if ui
+                                        .small_button("View")
+                                        .on_hover_text("Switch to this game")
+                                        .clicked()
+                                    {
+                                        jump_to_patch = true;
+                                    }
+                                    if let Some(f) = frac {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}%",
+                                                (f * 100.0).round() as u32
+                                            ))
+                                            .font(bold(12.0))
+                                            .color(ACCENT),
+                                        );
+                                    }
+                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(140.0, 7.0),
+                                        Sense::hover(),
+                                    );
+                                    progress_bar(
+                                        ui.painter(),
+                                        bar_rect,
+                                        frac,
+                                        ui.input(|i| i.time),
+                                    );
+                                },
+                            );
+                        });
+                    },
+                );
+                if jump_to_patch {
+                    self.select_game(&code);
+                    self.tab = 0;
+                }
+                if cancel_bg {
+                    self.cancel_patch();
+                }
+            }
+        }
         p.rect_filled(footer, 0, Color32::from_rgb(25, 28, 35));
         rule(&p, footer.left_top(), footer.right_top());
-        let play =
-            Rect::from_min_size(footer.min + egui::vec2(24.0, 24.0), egui::vec2(202.0, 52.0));
+        let patching_this = self.patching_selected();
+        let play_w = if patching_this { 156.0 } else { 202.0 };
+        let play = Rect::from_min_size(
+            footer.min + egui::vec2(24.0, 24.0),
+            egui::vec2(play_w, 52.0),
+        );
         let access = catalog::access(&self.game.product_code);
-        let title = if self.patch_cancel.is_some() && self.patch_can_cancel {
-            "CANCEL UPDATE"
-        } else if self.pending.is_some() {
-            "PLEASE WAIT"
-        } else if self.selected_running() || self.existing_game {
-            "RUNNING"
-        } else if self
-            .version_status
-            .as_ref()
-            .is_some_and(|status| status.needs_update())
-        {
-            "UPDATE"
-        } else if runner::install_root(&self.game).is_err() {
-            access.primary_action()
-        } else if self.signed_in_this_session {
-            "PLAY"
+        let installed = runner::install_root(&self.game).is_ok();
+        let owned = self.is_owned(&self.game.product_code);
+        let another_patching = self.active_patch.is_some() && !patching_this;
+        if patching_this {
+            let (can_cancel, cancelling) = self
+                .active_patch
+                .as_ref()
+                .map(|ap| (ap.can_cancel, ap.cancelling))
+                .unwrap_or((false, false));
+            let label = if cancelling {
+                "CANCELLING…"
+            } else if can_cancel {
+                "CANCEL"
+            } else {
+                "FINALIZING…"
+            };
+            if action(ui, play, label, false, can_cancel && !cancelling) {
+                self.cancel_patch();
+            }
         } else {
-            "LOG IN"
-        };
-        if action(
-            ui,
-            play,
-            title,
-            true,
-            (self.patch_cancel.is_some() && self.patch_can_cancel)
-                || (self.pending.is_none() && !self.selected_running() && !self.existing_game),
-        ) {
-            if let Some(cancel) = &self.patch_cancel {
-                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.status = "Cancelling update…".into();
-            } else if runner::install_root(&self.game).is_err() {
-                if access.requires_access_options() {
-                    self.open_link(shop_link(&self.game.product_code));
-                } else {
-                    self.start_update();
-                }
-            } else if self
+            let needs_update = self
                 .version_status
                 .as_ref()
-                .is_some_and(|status| status.needs_update())
-            {
-                self.start_update();
+                .is_some_and(|status| status.needs_update());
+            let can_install = !access.requires_access_options() || owned;
+            let title = if installed && !needs_update && self.chat.authorizing {
+                "SIGNING IN…"
+            } else if self.pending.is_some() {
+                "PLEASE WAIT"
+            } else if self.selected_running() || self.existing_game {
+                "RUNNING"
+            } else if installed && needs_update {
+                "UPDATE"
+            } else if !installed {
+                if owned {
+                    "INSTALL"
+                } else {
+                    access.primary_action()
+                }
             } else if self.signed_in_this_session {
-                self.play(ui.ctx());
+                "PLAY"
             } else {
-                self.login(ui.ctx());
+                "LOG IN"
+            };
+            let wants_patch = (installed && needs_update) || (!installed && can_install);
+            let enabled = self.pending.is_none()
+                && !(installed && !needs_update && self.chat.authorizing)
+                && !self.selected_running()
+                && !self.existing_game
+                && !(wants_patch && another_patching);
+            if action(ui, play, title, true, enabled) {
+                if !installed {
+                    if can_install {
+                        self.start_update();
+                    } else {
+                        self.open_link(shop_link(&self.game.product_code));
+                    }
+                } else if needs_update {
+                    self.start_update();
+                } else if self.signed_in_this_session {
+                    self.play(ui.ctx());
+                } else {
+                    self.login(ui.ctx());
+                }
             }
         }
         let options = Rect::from_min_size(
@@ -1606,41 +2064,94 @@ impl Launcher {
             self.diagnostics = false;
             self.settings = true;
         }
-        let update_message = self
-            .version_status
-            .as_ref()
-            .filter(|status| status.needs_update())
-            .map(|status| format!("Update required: {}", status.latest.name));
-        let status = if !self.status.is_empty() {
-            &self.status
-        } else if let Some(message) = &update_message {
-            message.as_str()
-        } else if self.status.is_empty() {
-            if runner::install_root(&self.game).is_err() {
-                access.label()
+        let info_left = options.right() + 24.0;
+        if patching_this {
+            if let Some(patch) = &self.active_patch {
+                let info = Rect::from_min_max(
+                    egui::pos2(info_left, footer.top() + 18.0),
+                    footer.max - egui::vec2(130.0, 14.0),
+                );
+                let frac = patch.fraction();
+                let detail = patch.detail_line();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&self.game.name).font(bold(14.0)).color(WHITE));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let pct = frac
+                                .map(|f| format!("{}%", (f * 100.0).round() as u32))
+                                .unwrap_or_else(|| "Preparing…".into());
+                            ui.label(RichText::new(pct).font(bold(13.0)).color(ACCENT));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let (bar, _) = ui
+                        .allocate_exact_size(egui::vec2(ui.available_width(), 9.0), Sense::hover());
+                    progress_bar(ui.painter(), bar, frac, ui.input(|i| i.time));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&detail).size(12.0).color(MUTED))
+                        .on_hover_text(&detail);
+                });
+            }
+        } else {
+            let update_message = self
+                .version_status
+                .as_ref()
+                .filter(|status| status.needs_update())
+                .map(|status| format!("Update required: {}", status.latest.name));
+            let status = if self.chat.authorizing && self.chat.refresh.started.is_some() {
+                "Complete sign-in in the Battle.net window. Cancel from the account menu to retry."
+            } else if !self.status.is_empty() {
+                &self.status
+            } else if let Some(message) = &update_message {
+                message.as_str()
+            } else if !installed && self.game.product_code == "W3" && !self.game.executable.is_empty() {
+                "Warcraft III.exe is missing. Open Game settings to locate the standalone installation."
+            } else if !installed {
+                if another_patching && (!access.requires_access_options() || owned) {
+                    "Another installation is in progress"
+                } else if owned {
+                    "Owned on your Battle.net account · Ready to install"
+                } else {
+                    access.label()
+                }
             } else if self.signed_in_this_session {
                 "Ready to launch"
             } else {
                 "Sign in to your Battle.net account"
-            }
-        } else {
-            &self.status
-        };
-        let is_error = ["stopped", "failed", "invalid", "missing", "could not"]
+            };
+            let is_error = [
+                "closed during startup",
+                "timed out",
+                "stopped",
+                "failed",
+                "invalid",
+                "missing",
+                "could not",
+                "mismatch",
+                "unsupported",
+                "choose an empty",
+            ]
             .iter()
             .any(|word| status.to_lowercase().contains(word));
-        let info = Rect::from_min_max(
-            footer.min + egui::vec2(310.0, 26.0),
-            footer.max - egui::vec2(130.0, 14.0),
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
-            ui.label(RichText::new(&self.game.name).font(bold(14.0)).color(WHITE));
-            ui.label(RichText::new(status).size(12.0).color(if is_error {
-                Color32::from_rgb(240, 145, 132)
-            } else {
-                MUTED
-            }));
-        });
+            let info = Rect::from_min_max(
+                egui::pos2(info_left, footer.top() + 24.0),
+                footer.max - egui::vec2(130.0, 12.0),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(info), |ui| {
+                ui.label(RichText::new(&self.game.name).font(bold(14.0)).color(WHITE));
+                ui.add(
+                    egui::Label::new(RichText::new(status).size(12.0).color(if is_error {
+                        Color32::from_rgb(240, 145, 132)
+                    } else if !installed && owned && self.status.is_empty() {
+                        GREEN
+                    } else {
+                        MUTED
+                    }))
+                    .wrap(),
+                )
+                .on_hover_text(status);
+            });
+        }
         let details = Rect::from_min_size(
             egui::pos2(split - 111.0, footer.center().y - 18.0),
             egui::vec2(88.0, 36.0),
@@ -1829,11 +2340,15 @@ impl Launcher {
             WHITE,
             true,
         );
+        let installed = runner::install_root(&self.game).is_ok();
+        let owned = self.is_owned(&self.game.product_code);
         type_at(
             p,
             rect.left_bottom() + egui::vec2(28.0, -36.0),
-            if runner::install_root(&self.game).is_ok() {
+            if installed {
                 "Installed · Ready when you are"
+            } else if owned {
+                "Owned on your Battle.net account · Ready to install"
             } else {
                 catalog::access(&self.game.product_code).label()
             },
@@ -1851,22 +2366,11 @@ impl Launcher {
         ui.label(RichText::new(match self.game.product_code.as_str(){"S1"=>"The original StarCraft and Brood War campaigns, with Remastered features available to licensed accounts.","Hero"=>"Team up with friends and bring Blizzard's heroes to the Nexus.",_=>"Install, update, and launch with your configured Wine or Proton runtime."}).size(15.0).color(MUTED));
         ui.add_space(16.0);
         let access = catalog::access(&self.game.product_code);
-        if access.requires_access_options() {
-            settings_note(ui, access.label());
+        if !installed && !owned && access.requires_access_options() {
             settings_note(
                 ui,
-                "Account ownership has not been verified. Installing files does not grant game access.",
+                "Already purchased? Press Refresh (F5) to sync your Battle.net licenses, or open Game settings to locate an existing folder.",
             );
-            if runner::install_root(&self.game).is_err()
-                && ui
-                    .add_enabled(
-                        self.pending.is_none(),
-                        egui::Button::new("Install with existing access…"),
-                    )
-                    .clicked()
-            {
-                self.start_update();
-            }
             ui.add_space(12.0);
         }
         ui.horizontal(|ui| {
@@ -1888,11 +2392,36 @@ impl Launcher {
         }
     }
     fn games(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Games").font(bold(28.0)).color(WHITE));
-        ui.add_space(8.0);
-        ui.label(RichText::new("Your Blizzard games").size(13.0).color(MUTED));
-        ui.add_space(24.0);
-        let width = ((ui.available_width() - 32.0) / 3.0).min(248.0).max(170.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Library").font(bold(27.0)).color(WHITE));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_sized([(ui.available_width()-14.0).min(260.0), 34.0],
+                    egui::TextEdit::singleline(&mut self.library_search)
+                        .hint_text("Search games").char_limit(80).vertical_align(egui::Align::Center));
+            });
+        });
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            for (filter, label) in ["All games", "Installed", "Owned"].iter().enumerate() {
+                ui.selectable_value(&mut self.library_filter, filter, *label);
+            }
+        });
+        ui.add_space(16.0);
+        if self.library_filter == 2 && !self.chat.ownership_checked {
+            ui.label(if self.chat.authorizing {
+                "Finish signing in to load your game licenses."
+            } else if self.chat.refresh.started.is_some() || self.chat.connection.is_some() && !self.chat.connected {
+                "Loading Battle.net licenses…"
+            } else {
+                "Press F5 to sync your Battle.net licenses."
+            });
+            return;
+        }
+        let available = ui.available_width() - 14.0;
+        let columns = ((available + 16.0) / 220.0).floor().clamp(1.0, 6.0);
+        let width = ((available + 16.0) / columns - 16.0).min(330.0);
+        let query = self.library_search.trim().to_lowercase();
+        let mut shown = 0;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(16.0, 16.0);
             for product in catalog::PRODUCTS {
@@ -1906,6 +2435,19 @@ impl Launcher {
                         .unwrap()
                 };
                 let installed = runner::install_root(&game).is_ok();
+                let owned = self.is_owned(product.code);
+                if !product.name.to_lowercase().contains(&query)
+                    || (self.library_filter == 1 && !installed)
+                    || (self.library_filter == 2 && !owned)
+                {
+                    continue;
+                }
+                shown += 1;
+                let patch_frac = self
+                    .active_patch
+                    .as_ref()
+                    .filter(|ap| ap.game.product_code == product.code)
+                    .map(|ap| ap.fraction());
                 let (card, response) = ui.allocate_exact_size(
                     egui::vec2(width, width * 9.0 / 16.0 + 74.0),
                     Sense::click(),
@@ -1914,6 +2456,13 @@ impl Launcher {
                 let picture = Rect::from_min_size(card.min, egui::vec2(width, width * 9.0 / 16.0));
                 p.rect_filled(picture, 4, Color32::from_rgb(14, 17, 23));
                 image(p, self.game_art_for(product.code), picture);
+                if let Some(frac) = patch_frac {
+                    let bar = Rect::from_min_max(
+                        egui::pos2(picture.left() + 8.0, picture.bottom() - 12.0),
+                        egui::pos2(picture.right() - 8.0, picture.bottom() - 5.0),
+                    );
+                    progress_bar(p, bar, frac, ui.input(|i| i.time));
+                }
                 p.rect_filled(
                     Rect::from_min_max(picture.left_bottom(), card.max),
                     4,
@@ -1921,21 +2470,29 @@ impl Launcher {
                 );
                 let title = p.layout(product.name.into(), bold(14.0), WHITE, width - 28.0);
                 p.galley(picture.left_bottom() + egui::vec2(14.0, 10.0), title, WHITE);
-                let label = if installed {
-                    "Installed"
+                let (label, label_color) = if let Some(frac) = patch_frac {
+                    let text = frac
+                        .map(|f| format!("Installing · {}%", (f * 100.0).round() as u32))
+                        .unwrap_or_else(|| "Preparing installation…".into());
+                    (text, ACCENT)
+                } else if installed {
+                    ("Installed".into(), GREEN)
+                } else if owned {
+                    (
+                        "Owned · Ready to install".into(),
+                        Color32::from_rgb(122, 192, 255),
+                    )
+                } else if !self.chat.ownership_checked && catalog::access(product.code).requires_access_options() {
+                    ("License unverified".into(), MUTED)
                 } else {
-                    catalog::access(product.code).label()
+                    (catalog::access(product.code).label().into(), MUTED)
                 };
-                let requirement = p.layout(
-                    label.into(),
-                    FontId::proportional(11.0),
-                    MUTED,
-                    width - 28.0,
-                );
+                let requirement =
+                    p.layout(label, FontId::proportional(11.0), label_color, width - 28.0);
                 p.galley(
                     picture.left_bottom() + egui::vec2(14.0, 42.0),
                     requirement,
-                    MUTED,
+                    label_color,
                 );
                 if response.hovered() {
                     p.rect_stroke(card, 4, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
@@ -1947,6 +2504,14 @@ impl Launcher {
                 response.context_menu(|ui| self.game_menu(ui, product.code));
             }
         });
+        if shown == 0 {
+            ui.add_space(16.0);
+            ui.label("No games match these filters.");
+            if ui.button("Show all games").clicked() {
+                self.library_search.clear();
+                self.library_filter = 0;
+            }
+        }
     }
     #[allow(dead_code)]
     fn game_details_sidebar(&mut self, ui: &mut egui::Ui, rect: Rect) {

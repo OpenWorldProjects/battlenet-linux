@@ -39,7 +39,7 @@ pub(super) fn begin(plan: &Plan, staging: &Path) -> Result<()> {
         let target = destination(&plan.root, &file.relative)?;
         let existed = target.exists();
         files.push(Change {
-            path: file.file.path.clone(),
+            path: file.relative.to_string_lossy().into_owned(),
             existed,
             old_hash: if existed {
                 Some(hash_file(&target)?)

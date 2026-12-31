@@ -26,11 +26,57 @@ enum Completed {
     Login(Result<auth::Account, String>),
     Probe(Result<(), String>),
     Authorization(Result<(), String>),
-    Update(Result<(), String>),
     Logout(Result<(), String>),
     Launch(Result<(runner::Game, Child), String>),
     Picked(discovery::Pick, Result<Option<std::path::PathBuf>, String>),
     Discovered(discovery::Found),
+    Uninstall(runner::Game, Result<(), String>),
+}
+struct ActivePatch {
+    game: runner::Game,
+    result: Receiver<Result<(), String>>,
+    progress: Receiver<patcher::Progress>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    can_cancel: bool,
+    cancelling: bool,
+    message: String,
+    completed: u64,
+    total: u64,
+    bytes_done: u64,
+    bytes_total: u64,
+    last_bytes: u64,
+    last_sample: Instant,
+    speed_bps: f64,
+}
+impl ActivePatch {
+    fn fraction(&self) -> Option<f32> {
+        if self.bytes_total > 0 {
+            Some((self.bytes_done as f64 / self.bytes_total as f64).clamp(0.0, 1.0) as f32)
+        } else if self.total > 0 {
+            Some((self.completed as f64 / self.total as f64).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        }
+    }
+    fn detail_line(&self) -> String {
+        if self.cancelling {
+            return "Cancelling…".into();
+        }
+        if self.bytes_total > 0 {
+            let done = ui::format_bytes(self.bytes_done);
+            let total = ui::format_bytes(self.bytes_total);
+            if self.speed_bps >= 1024.0 {
+                format!(
+                    "Downloading · {done} / {total} · {}/s",
+                    ui::format_bytes(self.speed_bps as u64)
+                )
+            } else {
+                format!("Downloading · {done} / {total}")
+            }
+        } else {
+            self.message.clone()
+        }
+    }
 }
 struct Artwork {
     bnet: TextureHandle,
@@ -66,7 +112,7 @@ struct Launcher {
     discovered: Option<discovery::Found>,
     settings_message: Option<String>,
     art: Artwork,
-    children: Vec<(runner::Game, Child)>,
+    children: Vec<(runner::Game, Child, Instant)>,
     tray: tray::Controller,
     close_to_tray: bool,
     close_choice_remembered: bool,
@@ -91,15 +137,13 @@ struct Launcher {
     version_error: Option<String>,
     version_key: String,
     update_requested: Option<String>,
-    patch_progress: Option<Receiver<patcher::Progress>>,
-    patch_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    patch_can_cancel: bool,
-    patch_fraction: Option<f32>,
+    active_patch: Option<ActivePatch>,
     patch_retry_at: Instant,
     next_version_check: Instant,
     settings: bool,
     app_settings: bool,
     diagnostics: bool,
+    uninstall_prompt: Option<runner::Game>,
     log: String,
     signed_in_this_session: bool,
     session_verified: bool,
@@ -109,6 +153,9 @@ struct Launcher {
     account: Option<auth::Account>,
     library: bool,
     tab: usize,
+    library_filter: usize,
+    library_search: String,
+    contact_search: String,
     build_label: Option<String>,
 }
 impl Launcher {
@@ -379,15 +426,13 @@ impl Launcher {
             version_error: None,
             version_key: String::new(),
             update_requested: None,
-            patch_progress: None,
-            patch_cancel: None,
-            patch_can_cancel: false,
-            patch_fraction: None,
+            active_patch: None,
             patch_retry_at: Instant::now(),
             next_version_check: Instant::now(),
             settings: false,
             app_settings: false,
             diagnostics: false,
+            uninstall_prompt: None,
             log: String::new(),
             signed_in_this_session: has_account,
             session_verified: false,
@@ -397,6 +442,9 @@ impl Launcher {
             account: remembered,
             library: has_account || std::env::args().any(|arg| arg == "--library"),
             tab: 0,
+            library_filter: 0,
+            library_search: String::new(),
+            contact_search: String::new(),
         };
         if has_account {
             app.enter_library(ctx);
@@ -428,6 +476,7 @@ impl Launcher {
                     battle_tag: Some("Preview#1234".into()),
                 });
                 app.chat.connected = true;
+                app.chat.status = "Connected to Battle.net chat".into();
                 app.chat.friends_loaded = true;
                 app.chat.avatars.insert((1, 12345), 324);
                 for (index, avatar) in [37, 85, 145, 324].into_iter().enumerate() {
@@ -464,6 +513,36 @@ impl Launcher {
                 app.tab = 2;
             }
             app.chat.open = std::env::args().any(|arg| arg == "--preview-chat");
+            if std::env::args().any(|arg| arg == "--preview-history") {
+                if let Some(peer) = app.chat.contacts.first().cloned() {
+                    app.chat.selected = Some(peer.id);
+                    app.chat.open = true;
+                    app.chat.history.insert(
+                        (peer.id.high, peer.id.low),
+                        chat::HistoryState {
+                            loaded: true,
+                            continuation: 1,
+                            ..Default::default()
+                        },
+                    );
+                    for (index, (outgoing, content)) in [
+                        (false, "Sample conversation history"),
+                        (true, "Older messages appear in this conversation."),
+                        (false, "Ready for another game?"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        app.chat.messages.push(chat::Message {
+                            history_id: Some((100, index as u64, 1)),
+                            peer: peer.id,
+                            name: peer.name.clone(),
+                            text: content.into(),
+                            outgoing,
+                        });
+                    }
+                }
+            }
             app.settings = std::env::args().any(|arg| arg == "--preview-game-settings");
             app.app_settings = std::env::args().any(|arg| arg == "--preview-launcher-settings");
         }
@@ -472,17 +551,137 @@ impl Launcher {
         }
         app
     }
+    fn is_owned(&self, code: &str) -> bool {
+        self.chat.owned_products.contains(code)
+    }
+    fn refresh_profiles(&mut self) {
+        for profile in &mut self.profiles {
+            if let Ok(product) = catalog::product(&profile.product_code) {
+                if let Ok(root) = catalog::target_root(profile) {
+                    if !std::path::Path::new(&profile.executable).is_file() {
+                        if let Some(exe) = discovery::resolve(&root, product.executable) {
+                            if exe.is_file() {
+                                profile.executable = exe.to_string_lossy().into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(product) = catalog::product(&self.game.product_code) {
+            if let Ok(root) = catalog::target_root(&self.game) {
+                if !std::path::Path::new(&self.game.executable).is_file() {
+                    if let Some(exe) = discovery::resolve(&root, product.executable) {
+                        if exe.is_file() {
+                            self.game.executable = exe.to_string_lossy().into();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(current) = self
+            .profiles
+            .iter_mut()
+            .find(|g| g.product_code == self.game.product_code)
+        {
+            *current = self.game.clone();
+        }
+        self.existing_game = runner::game_running(&self.game);
+        self.build_label =
+            runner::installed_build(&self.game).map(|s| s.trim_start_matches("Base").into());
+    }
+    fn cancel_connection(&mut self) {
+        self.chat_paused = true;
+        self.login_via_chat = false;
+        if self.chat.connected {
+            self.chat.disconnect();
+        } else {
+            // A cancelled reconnect should preserve the current user's local chat history.
+            self.chat.connection.take();
+            self.chat.refresh = chat::Refresh::default();
+            self.chat.authorizing = false;
+            self.chat.status = "Sign-in cancelled.".into();
+        }
+        self.status = "Disconnected. Press F5 to reconnect.".into();
+    }
+    fn refresh_all(&mut self, ctx: &egui::Context) {
+        if self.chat.refresh.started.is_some() {
+            return;
+        }
+        self.refresh_profiles();
+        self.version_status = None;
+        self.version_error = None;
+        self.version_key.clear();
+        self.update_requested = None;
+        self.patch_retry_at = Instant::now();
+        self.next_version_check = Instant::now();
+        self.check_updates();
+        if self.settings && self.pending.is_none() {
+            self.discover();
+        }
+        if self.session_check.is_some() {
+            self.status = "Checking saved sign-in…".into();
+            return;
+        }
+        if self.chat.connected {
+            if self.chat.connection.as_ref().is_some_and(|connection|
+                connection.commands.send(chat::Command::RefreshAccount).is_ok())
+            {
+                self.chat.refresh.begin();
+                self.status = "Refreshing account and library…".into();
+            } else {
+                self.status = "Connection closed. Press F5 to reconnect.".into();
+            }
+        } else if self.account.is_none() {
+            self.status = "Local games scanned. Sign in to sync your library.".into();
+        } else if self.login_via_chat || self.chat.connection.is_some() {
+            self.status = if self.chat.authorizing {
+                "Complete sign-in in the Battle.net window.".into()
+            } else {
+                "Connecting to Battle.net…".into()
+            };
+            self.chat.refresh.begin();
+        } else if self.pending.is_some() {
+            self.status = "Local games scanned. Finish the current task before syncing.".into();
+        } else if self.game.region == "CN" {
+            self.login(ctx);
+        } else if let Some(account) = self.account.clone() {
+            self.chat.error = false;
+            self.chat_paused = false;
+            self.next_chat_connect = Instant::now() + Duration::from_secs(30);
+            self.chat.status = "Connecting…".into();
+            self.chat.connection = Some(chat::Connection::start(
+                self.game.region.clone(), account, ctx.clone(),
+            ));
+            self.session_note.clear();
+            self.chat.refresh.begin();
+            self.status = "Connecting to refresh account and library…".into();
+        }
+        ctx.request_repaint();
+    }
+    fn patching_selected(&self) -> bool {
+        self.active_patch
+            .as_ref()
+            .is_some_and(|p| p.game.product_code == self.game.product_code)
+    }
+    fn cancel_patch(&mut self) {
+        if let Some(patch) = &mut self.active_patch {
+            if patch.can_cancel {
+                patch
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                patch.cancelling = true;
+            }
+        }
+    }
     fn selected_running(&self) -> bool {
         self.existing_game
             || self
                 .children
                 .iter()
-                .any(|(game, _)| game.product_code == self.game.product_code)
+                .any(|(game, _, _)| game.product_code == self.game.product_code)
     }
     fn select_game(&mut self, code: &str) {
-        if self.pending.is_some() {
-            return;
-        }
         if let Some(current) = self
             .profiles
             .iter_mut()
@@ -541,6 +740,7 @@ impl Launcher {
             || self.login_via_chat
             || self.session_check.is_some()
             || self.selected_running()
+            || self.patching_selected()
         {
             return;
         }
@@ -565,8 +765,25 @@ impl Launcher {
     fn start_update(&mut self) {
         self.start_patch(false);
     }
+    fn start_uninstall(&mut self, game: runner::Game) {
+        if self.pending.is_some()
+            || self
+                .active_patch
+                .as_ref()
+                .is_some_and(|p| p.game.product_code == game.product_code)
+            || runner::game_running(&game)
+        {
+            return;
+        }
+        self.uninstall_prompt = None;
+        self.status = format!("Uninstalling {}…", game.name);
+        self.job(move || {
+            let result = patcher::uninstall(&game);
+            Completed::Uninstall(game, result)
+        });
+    }
     fn start_patch(&mut self, repair: bool) {
-        if self.pending.is_some() || self.selected_running() || self.existing_game {
+        if self.active_patch.is_some() || self.selected_running() || self.existing_game {
             return;
         }
         if let Some(status) = &self.version_status {
@@ -576,31 +793,52 @@ impl Launcher {
             ));
         }
         let game = self.game.clone();
-        self.status = "Planning game update…".into();
-        let (tx, rx) = mpsc::channel();
+        let initial_message = if runner::install_root(&game).is_err() {
+            format!("Preparing {} installation…", game.name)
+        } else if repair {
+            format!("Preparing {} scan & repair…", game.name)
+        } else {
+            format!("Preparing {} update…", game.name)
+        };
+        let (ptx, prx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.patch_progress = Some(rx);
-        self.patch_cancel = Some(cancel.clone());
-        self.patch_can_cancel = true;
-        self.patch_fraction = None;
-        self.job(move || {
-            Completed::Update(
-                if repair {
-                    patcher::repair(&game, cancel, |progress| {
-                        let _ = tx.send(progress);
-                    })
-                } else {
-                    patcher::run(
-                        &game,
-                        cancel,
-                        |progress| {
-                            let _ = tx.send(progress);
-                        },
-                        false,
-                    )
-                }
-                .map(|_| ()),
-            )
+        let worker_cancel = cancel.clone();
+        let worker_game = game.clone();
+        std::thread::spawn(move || {
+            let outcome = if repair {
+                patcher::repair(&worker_game, worker_cancel, |progress| {
+                    let _ = ptx.send(progress);
+                })
+            } else {
+                patcher::run(
+                    &worker_game,
+                    worker_cancel,
+                    |progress| {
+                        let _ = ptx.send(progress);
+                    },
+                    false,
+                )
+            }
+            .map(|_| ());
+            let _ = rtx.send(outcome);
+        });
+        self.status.clear();
+        self.active_patch = Some(ActivePatch {
+            game,
+            result: rrx,
+            progress: prx,
+            cancel,
+            can_cancel: true,
+            cancelling: false,
+            message: initial_message,
+            completed: 0,
+            total: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            last_bytes: 0,
+            last_sample: Instant::now(),
+            speed_bps: 0.0,
         });
     }
     fn check_updates(&mut self) {
@@ -626,9 +864,7 @@ impl Launcher {
     }
     fn quit_launcher(&mut self, ctx: &egui::Context) {
         self.close_prompt = false;
-        if let Some(cancel) = &self.patch_cancel {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.cancel_patch();
         self.force_quit = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -700,6 +936,22 @@ impl Launcher {
         if self.login_via_chat && (self.chat.error || self.chat.connection.is_none()) {
             self.login_via_chat = false;
             self.status = self.chat.status.clone();
+        }
+        if self.chat.refresh.started.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if let Some(result) = self.chat.refresh.result.take() {
+            if result.is_err() && !self.chat.connected && self.chat.connection.is_some() {
+                self.chat.connection.take();
+                self.chat.authorizing = false;
+                self.chat.error = true;
+                self.login_via_chat = false;
+                self.chat.status = "Sign-in timed out. Press F5 to reconnect.".into();
+            }
+            self.status = match result {
+                Ok(()) => "Account and library up to date.".into(),
+                Err(error) => error,
+            };
         }
         if self.chat.connected && self.account.is_some() {
             // Chat validates the returned account ID before emitting Connected.
@@ -796,9 +1048,7 @@ impl Launcher {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 tray::Action::Quit => {
-                    if let Some(cancel) = &self.patch_cancel {
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    self.cancel_patch();
                     self.force_quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -822,12 +1072,63 @@ impl Launcher {
             self.existing_game = runner::game_running(&self.game);
             self.next_process_check = Instant::now() + Duration::from_secs(3);
         }
-        if let Some(rx) = &self.patch_progress {
-            while let Ok(progress) = rx.try_recv() {
-                self.patch_can_cancel = !progress.message.starts_with("Applying verified patch");
-                self.patch_fraction =
-                    (progress.total > 0).then(|| progress.completed as f32 / progress.total as f32);
-                self.status = progress.message;
+        let mut finished_patch = None;
+        if let Some(patch) = &mut self.active_patch {
+            while let Ok(progress) = patch.progress.try_recv() {
+                patch.can_cancel = !progress.message.starts_with("Applying verified patch");
+                patch.completed = progress.completed;
+                patch.total = progress.total;
+                patch.bytes_done = progress.bytes_done;
+                patch.bytes_total = progress.bytes_total;
+                patch.message = progress.message;
+                let elapsed = patch.last_sample.elapsed().as_secs_f64();
+                if elapsed >= 0.4 {
+                    let delta = patch.bytes_done.saturating_sub(patch.last_bytes) as f64;
+                    let instant_rate = delta / elapsed;
+                    patch.speed_bps = if patch.speed_bps == 0.0 {
+                        instant_rate
+                    } else {
+                        patch.speed_bps * 0.65 + instant_rate * 0.35
+                    };
+                    patch.last_bytes = patch.bytes_done;
+                    patch.last_sample = Instant::now();
+                }
+            }
+            match patch.result.try_recv() {
+                Ok(outcome) => finished_patch = Some(outcome),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished_patch = Some(Err("Installation stopped unexpectedly.".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(outcome) = finished_patch {
+            if let Some(patch) = self.active_patch.take() {
+                match outcome {
+                    Ok(()) => {
+                        self.refresh_profiles();
+                        let msg = format!("{} is ready.", patch.game.name);
+                        runner::record_patch_log(&patch.game, &msg);
+                        if self.game.product_code == patch.game.product_code {
+                            self.status = msg;
+                            self.next_version_check = Instant::now();
+                        } else {
+                            self.status = format!("{} finished installing.", patch.game.name);
+                        }
+                    }
+                    Err(error) => {
+                        runner::record_patch_log(&patch.game, &error);
+                        self.patch_retry_at = Instant::now() + Duration::from_secs(5 * 60);
+                        if !error.starts_with("Update cancelled") {
+                            self.update_requested = None;
+                        }
+                        if self.game.product_code == patch.game.product_code {
+                            self.status = error;
+                        } else {
+                            self.status = format!("{}: {error}", patch.game.name);
+                        }
+                    }
+                }
             }
         }
         let key = updates::installation_key(&self.game);
@@ -926,11 +1227,6 @@ impl Launcher {
                             self.status = "Signed in to Battle.net.".into();
                             self.enter_library(ctx);
                         }
-                        Completed::Update(Ok(())) => {
-                            self.status = "Game update completed.".into();
-                            self.patch_progress = None; self.patch_cancel = None; self.patch_fraction = None;
-                            self.next_version_check = Instant::now();
-                        }
                         Completed::Authorization(Ok(())) => {
                             self.status = "Game authorization refreshed. Press Play to start.".into();
                         }
@@ -948,18 +1244,24 @@ impl Launcher {
                         }
                         Completed::Launch(Ok((game,child))) => {
                             self.status = format!("{} started.",game.name);
-                            self.children.push((game,child));
+                            self.children.push((game,child,Instant::now()));
                         }
-                        Completed::Login(Err(e))
+                        Completed::Uninstall(game, Ok(())) => {
+                            if game.product_code == self.game.product_code {
+                                self.version_status = None;
+                                self.version_error = None;
+                                self.build_label = None;
+                                self.version_key.clear();
+                                self.settings = false;
+                            }
+                            self.discovered = None;
+                            self.status = format!("Uninstalled {}.", game.name);
+                        }
+                        Completed::Uninstall(_, Err(e))
+                        | Completed::Login(Err(e))
                         | Completed::Logout(Err(e))
                         | Completed::Launch(Err(e))
                         | Completed::Authorization(Err(e)) => self.status = e,
-                        Completed::Update(Err(error)) => {
-                            self.status = error;
-                            self.patch_progress = None; self.patch_cancel = None; self.patch_fraction = None;
-                            self.patch_retry_at = Instant::now() + Duration::from_secs(5 * 60);
-                            if !self.status.starts_with("Update cancelled") { self.update_requested = None; }
-                        }
                         Completed::Probe(Err(_)) => {
                             self.status = "No saved game authorization. It will be requested when you press Play.".into()
                         }
@@ -968,9 +1270,6 @@ impl Launcher {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.status = "Background operation stopped unexpectedly.".into();
-                    self.patch_progress = None;
-                    self.patch_cancel = None;
-                    self.patch_fraction = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -980,10 +1279,17 @@ impl Launcher {
             let exit = self.children[index].1.try_wait();
             match exit {
                 Ok(Some(exit)) => {
-                    let (game, _) = self.children.remove(index);
+                    let (game, _, started) = self.children.remove(index);
                     runner::record_game_exit(&game, exit);
                     if game.product_code == self.game.product_code {
-                        self.status = if exit.success() {
+                        self.status = if exit.success()
+                            && started.elapsed() < Duration::from_secs(8)
+                        {
+                            format!(
+                                "{} closed during startup. Open Details for the runtime log.",
+                                game.name
+                            )
+                        } else if exit.success() {
                             format!("{} closed.", game.name)
                         } else {
                             format!(
@@ -1004,6 +1310,7 @@ impl Launcher {
             }
         }
         if self.game.auto_update
+            && self.active_patch.is_none()
             && self.pending.is_none()
             && !self.selected_running()
             && !self.existing_game
@@ -1019,7 +1326,9 @@ impl Launcher {
                 }
             }
         }
-        if self.pending.is_some()
+        if self.active_patch.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.pending.is_some()
             || self.login_via_chat
             || self.session_check.is_some()
             || self.selected_running()
@@ -1056,6 +1365,9 @@ impl Launcher {
         self.chat.connection = Some(chat::Connection::login(region, ctx.clone()));
     }
     fn play(&mut self, ctx: &egui::Context) {
+        if self.patching_selected() {
+            return;
+        }
         if self
             .version_status
             .as_ref()
@@ -1152,17 +1464,22 @@ impl eframe::App for Launcher {
                     if ui.button("Refresh").clicked() {
                         self.log = runner::read_log(&self.game).unwrap_or_else(|e| e.to_string());
                     }
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.log)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_rows(18)
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
-                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(420.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&self.log).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
                 });
         }
         if self.close_prompt {
             self.close_confirmation(ui.ctx());
+        }
+        if self.uninstall_prompt.is_some() {
+            self.uninstall_confirmation(ui.ctx());
         }
     }
 }
@@ -1219,7 +1536,15 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if cfg!(debug_assertions) && std::env::args().any(|arg| arg == "--check-chat") {
+    if cfg!(debug_assertions)
+        && std::env::args()
+            .any(|arg| matches!(arg.as_str(), "--check-chat" | "--check-chat-history"))
+    {
+        let check_history = std::env::args().any(|arg| arg == "--check-chat-history");
+        let mut history_requested = Vec::new();
+        let mut history_responses = 0;
+        let mut history_messages = 0;
+        let mut friends_received = false;
         let Some(account) = runner::remembered_account() else {
             eprintln!("No saved account for chat check.");
             std::process::exit(2);
@@ -1238,14 +1563,50 @@ fn main() -> eframe::Result {
                     connected_at = Some(Instant::now());
                     println!("Chat account authenticated.");
                 }
-                Ok(chat::Event::Friend(_)) => contacts += 1,
+                Ok(chat::Event::Friend(peer)) => {
+                    contacts += 1;
+                    if check_history
+                        && history_requested.len() < 10
+                        && !history_requested.contains(&peer.id)
+                    {
+                        history_requested.push(peer.id);
+                        let _ = connection.commands.send(chat::Command::History(peer, 0, 0));
+                    }
+                }
+                Ok(chat::Event::History(_, messages, continuation)) => {
+                    history_responses += 1;
+                    history_messages += messages.len();
+                    println!(
+                        "History page received: {} messages; older page available: {}.",
+                        messages.len(),
+                        continuation != 0
+                    );
+                }
+                Ok(chat::Event::FriendsLoaded) => friends_received = true,
+                Ok(chat::Event::HistoryFailed(_, error)) => {
+                    eprintln!("History check failed: {error}");
+                    std::process::exit(1);
+                }
                 Ok(chat::Event::Failed(error)) => {
                     eprintln!("Chat check failed: {error}");
                     std::process::exit(1);
                 }
                 _ => {}
             }
-            if connected_at.is_some_and(|time| time.elapsed() > Duration::from_secs(8)) {
+            if check_history
+                && friends_received
+                && history_responses > 0
+                && history_responses == history_requested.len()
+            {
+                println!(
+                    "History check succeeded: {history_responses} contacts, {history_messages} messages. No message contents logged; no messages sent."
+                );
+                let _ = connection.commands.send(chat::Command::Disconnect);
+                return Ok(());
+            }
+            if !check_history
+                && connected_at.is_some_and(|time| time.elapsed() > Duration::from_secs(8))
+            {
                 let _ = connection.commands.send(chat::Command::Disconnect);
                 println!("Friend records received: {contacts}. No messages sent.");
                 return Ok(());

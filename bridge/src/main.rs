@@ -434,9 +434,14 @@ pub extern "system" fn mainCRTStartup() -> ! {
         None
     };
     let mut resume_build = "";
+    let mut borderless = false;
     let resume_root = if mode == "resume" {
         let root = lines.next().unwrap_or("");
         resume_build = lines.next().unwrap_or("");
+        if product == "W3" && resume_build == "borderless" {
+            borderless = true;
+            resume_build = "";
+        }
         let valid_build = resume_build.is_empty()
             || (resume_build.starts_with("Base")
                 && resume_build.len() > 4
@@ -461,7 +466,7 @@ pub extern "system" fn mainCRTStartup() -> ! {
             unsafe {
                 RegCloseKey(key);
             }
-            start_game(root, "", product);
+            start_game(root, "", product, false);
         }
     }
     if resume_root.is_some()
@@ -535,7 +540,7 @@ pub extern "system" fn mainCRTStartup() -> ! {
             RegCloseKey(key);
         }
         if let Some(root) = resume_root {
-            start_game(root, resume_build, product);
+            start_game(root, resume_build, product, borderless);
         }
         acknowledge(b"ticket-ready\n");
         finish(87);
@@ -617,7 +622,7 @@ pub extern "system" fn mainCRTStartup() -> ! {
     acknowledge(b"stored\n");
     finish(87);
 }
-fn start_game(root: &str, build: &str, product: &str) -> ! {
+fn start_game(root: &str, build: &str, product: &str, borderless: bool) -> ! {
     unsafe {
         let mut cmd = [0u16; 1400];
         let mut i = 0;
@@ -658,6 +663,7 @@ fn start_game(root: &str, build: &str, product: &str) -> ! {
             "Fen" => "\" -nostreamline -sso -launch",
             "WoWA" => "\" -launch -initialgamemode=bccfresh",
             "Pro" | "W1R" | "W2R" | "OSI" => "\"",
+            "W3" if borderless => "\" -launch -windowmode windowedfullscreen",
             "W3" | "WoW" | "WoWC" | "WoWE" | "WTCG" => "\" -launch",
             "Hero" => "\" -sso=1 -launch -uid heroes",
             _ => "\" -sso=1 -launch -uid s2 -dataDir \"",

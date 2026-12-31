@@ -53,3 +53,8 @@ The dark theme is explicit across buttons, menus, fields and popups, including o
 All 15 catalogue entries now have bundled official game artwork. Landscape library frames and aspect-preserving image placement avoid stretching or trimming the source art; portrait Warcraft artwork is letterboxed. WoW editions currently share WoW artwork. Missing licensed games show BUY and subscription editions show SUBSCRIBE. These describe product requirements, not verified account ownership; purchases do not automatically switch the action to Install. Existing owners retain Install with existing access.
 
 Account menu → Refresh session reconnects using saved credentials and retains the local conversation. It is disabled during an active sign-in attempt; CN uses its existing website login flow. The separate game-authorization refresh remains in Game settings. Neither action is an entitlement query.
+
+
+## Retained conversation history
+
+Selecting a contact now requests Blizzard's retained whisper history. Both views support loading/error states and manual pagination. Live read-only calls succeeded with empty results for all four current contacts, whose missing messages were months old. This does not recover those messages. Nonempty parsing, account isolation and overlapping-page merging are covered by synthetic tests; real nonempty pages still need confirmation. See chat.md.

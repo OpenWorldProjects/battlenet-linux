@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -26,6 +26,8 @@ pub struct Progress {
     pub message: String,
     pub completed: u64,
     pub total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 #[derive(Debug)]
 pub struct Summary {
@@ -143,55 +145,60 @@ impl Cdn {
             .unwrap_or_else(|| formats::hex(&key));
         formats::key(&hash)?;
         let mut last = "No CDN hosts available.".to_owned();
-        for base in &self.bases {
-            let url = format!(
-                "{base}/{kind}/{}/{}/{}{suffix}",
-                &hash[..2],
-                &hash[2..4],
-                hash
-            );
-            let mut request = self.client.get(url);
-            if let Some(location) = location {
-                let end = location
-                    .offset
-                    .checked_add(location.size)
-                    .and_then(|n| n.checked_sub(1))
-                    .ok_or("Invalid CDN range.")?;
-                request = request.header(
-                    reqwest::header::RANGE,
-                    format!("bytes={}-{}", location.offset, end),
-                );
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(400 * attempt as u64));
             }
-            match request
-                .send()
-                .and_then(|response| response.error_for_status())
-            {
-                Ok(response) => {
-                    if location.is_some()
-                        && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                    {
-                        last = "CDN ignored the requested archive range.".into();
-                        continue;
-                    }
-                    if let Some(location) = location {
-                        let expected = format!(
-                            "bytes {}-{}",
-                            location.offset,
-                            location.offset + location.size - 1
-                        );
-                        if !response
-                            .headers()
-                            .get(reqwest::header::CONTENT_RANGE)
-                            .and_then(|s| s.to_str().ok())
-                            .is_some_and(|s| s.starts_with(&(expected + "/")))
+            for base in &self.bases {
+                let url = format!(
+                    "{base}/{kind}/{}/{}/{}{suffix}",
+                    &hash[..2],
+                    &hash[2..4],
+                    hash
+                );
+                let mut request = self.client.get(url);
+                if let Some(location) = location {
+                    let end = location
+                        .offset
+                        .checked_add(location.size)
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or("Invalid CDN range.")?;
+                    request = request.header(
+                        reqwest::header::RANGE,
+                        format!("bytes={}-{}", location.offset, end),
+                    );
+                }
+                match request
+                    .send()
+                    .and_then(|response| response.error_for_status())
+                {
+                    Ok(response) => {
+                        if location.is_some()
+                            && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
                         {
-                            last = "CDN returned an unexpected archive range.".into();
+                            last = "CDN ignored the requested archive range.".into();
                             continue;
                         }
+                        if let Some(location) = location {
+                            let expected = format!(
+                                "bytes {}-{}",
+                                location.offset,
+                                location.offset + location.size - 1
+                            );
+                            if !response
+                                .headers()
+                                .get(reqwest::header::CONTENT_RANGE)
+                                .and_then(|s| s.to_str().ok())
+                                .is_some_and(|s| s.starts_with(&(expected + "/")))
+                            {
+                                last = "CDN returned an unexpected archive range.".into();
+                                continue;
+                            }
+                        }
+                        return Ok(response);
                     }
-                    return Ok(response);
+                    Err(error) => last = error.to_string(),
                 }
-                Err(error) => last = error.to_string(),
             }
         }
         Err(format!(
@@ -237,21 +244,30 @@ impl Cdn {
         Ok(bytes)
     }
     fn file(&self, item: &Item, cancel: &AtomicBool) -> Result<PathBuf> {
+        self.file_with_bytes(item, cancel, None)
+    }
+    fn file_with_bytes(
+        &self,
+        item: &Item,
+        cancel: &AtomicBool,
+        downloaded: Option<&AtomicU64>,
+    ) -> Result<PathBuf> {
         cancelled(cancel)?;
         let path = self
             .cache
             .join(format!("{}.encoded", formats::hex(&item.key)));
         let verify = |path: &Path| -> Result<()> {
             if item.raw {
-                if hash_file(path)? != item.key {
-                    return Err("Patch-manifest checksum mismatch.".into());
-                }
-                Ok(())
+                formats::verify_patch_file(path, item.key)
             } else {
                 formats::verify_file(path, item.key)
             }
         };
         if path.is_file() && verify(&path).is_ok() {
+            if let Some(counter) = downloaded {
+                let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                counter.fetch_add(sz, Ordering::Relaxed);
+            }
             return Ok(path);
         }
         let part = path.with_extension(format!("{}.part", std::process::id()));
@@ -273,6 +289,9 @@ impl Cdn {
                 break;
             }
             length += n as u64;
+            if let Some(counter) = downloaded {
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
             if length > (1 << 30) - 510 {
                 return Err("Downloaded content exceeds CASC archive limit.".into());
             }
@@ -308,7 +327,7 @@ impl Cdn {
                 cancel,
             )?;
             let length = fs::metadata(&path).map_err(|e| e.to_string())?.len();
-            if length > 256 * 1024 * 1024 {
+            if length > 512 * 1024 * 1024 {
                 return Err("Blizzard metadata exceeds supported size.".into());
             }
             fs::read(path).map_err(|e| e.to_string())?
@@ -442,6 +461,8 @@ fn plan(
     let rows = formats::table(&cdns)?;
     let cdn_row = row(&rows, "Name", &game.region)?;
     let path = field(cdn_row, "Path")?;
+    let cdn_hosts = cdn_row.get("Hosts").cloned().unwrap_or_default();
+    let cdn_servers = cdn_row.get("Servers").cloned().unwrap_or_default();
     if path.contains("..")
         || !path
             .bytes()
@@ -473,6 +494,15 @@ fn plan(
             };
             bases.push(format!("https://{host}/{path}"));
         }
+    }
+    let fallback_host = match game.region.as_str() {
+        "US" => "us.cdn.blizzard.com",
+        "KR" => "kr.cdn.blizzard.com",
+        _ => "eu.cdn.blizzard.com",
+    };
+    let fallback_base = format!("https://{fallback_host}/{path}");
+    if !bases.contains(&fallback_base) {
+        bases.push(fallback_base);
     }
     bases.sort();
     bases.dedup();
@@ -517,7 +547,8 @@ fn plan(
         .get("root")
         .and_then(|v| v.first())
         .map(|s| formats::key(s))
-        .transpose()?;
+        .transpose()?
+        .filter(|key| *key != [0; 16]);
     let mut wanted: HashSet<Key> = files.iter().map(|f| f.content).collect();
     if let Some(key) = root_content {
         wanted.insert(key);
@@ -566,7 +597,8 @@ fn plan(
         if let (Ok(_), Ok(key)) = (formats::key(&values[0]), formats::key(&values[1])) {
             let size = config
                 .get(&format!("{name}-size"))
-                .and_then(|v| v.last())
+                .filter(|v| v.len() == 2)
+                .and_then(|v| v.get(1))
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             if !storage.contains(&key) {
@@ -632,6 +664,7 @@ fn plan(
                 message: format!("Scanning game data ({}/{count})…", i + 1),
                 completed: i as u64,
                 total: count as u64,
+                ..Progress::default()
             });
             if storage.verify(&key).is_err() {
                 cancelled(cancel)?;
@@ -662,14 +695,86 @@ fn plan(
             .get("archives")
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let local_indices = data.join("indices");
+        // Prefetch missing CDN archive indices concurrently so large games plan quickly.
+        let missing_archives: Vec<_> = archives
+            .iter()
+            .filter_map(|archive| {
+                let key = formats::key(archive).ok()?;
+                let name = format!("{}.index", formats::hex(&key));
+                (!local_indices.join(&name).is_file() && !cdn.cache.join(&name).is_file())
+                    .then_some(key)
+            })
+            .collect();
+        if !missing_archives.is_empty() {
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let total_missing = missing_archives.len();
+            let mut fetch_err = None;
+            std::thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                for _ in 0..8.min(total_missing) {
+                    let tx = tx.clone();
+                    let next_idx = &next_idx;
+                    let failed = &failed;
+                    let missing_archives = &missing_archives;
+                    let cdn = &cdn;
+                    let local_indices = &local_indices;
+                    scope.spawn(move || {
+                        loop {
+                            if failed.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(&key) = missing_archives.get(i) else {
+                                break;
+                            };
+                            let res = cdn.index(key, local_indices).map(|_| ());
+                            if res.is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            }
+                            let _ = tx.send(res);
+                        }
+                    });
+                }
+                drop(tx);
+                let mut done = 0usize;
+                for res in rx {
+                    match res {
+                        Ok(()) => {
+                            done += 1;
+                            progress(Progress {
+                                message: format!(
+                                    "Downloading archive indices ({done}/{total_missing})…"
+                                ),
+                                completed: done as u64,
+                                total: total_missing as u64,
+                                ..Progress::default()
+                            });
+                        }
+                        Err(e) => {
+                            if fetch_err.is_none() {
+                                fetch_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            });
+            cancelled(cancel)?;
+            if let Some(error) = fetch_err {
+                return Err(error);
+            }
+        }
         for (i, archive) in archives.iter().enumerate() {
             cancelled(cancel)?;
-            message(
-                progress,
-                format!("Locating patch content ({}/{})…", i + 1, archives.len()),
-            );
+            if i % 16 == 0 || i + 1 == archives.len() {
+                message(
+                    progress,
+                    format!("Locating patch content ({}/{})…", i + 1, archives.len()),
+                );
+            }
             let key = formats::key(archive)?;
-            let bytes = cdn.index(key, &data.join("indices"))?;
+            let bytes = cdn.index(key, &local_indices)?;
             let found = formats::archive_index(&bytes, archive, &needed)?;
             for key in found.keys() {
                 needed.remove(key);
@@ -713,6 +818,9 @@ fn plan(
             for (name, value) in [
                 ("Build Key", formats::hex(&build)),
                 ("CDN Key", formats::hex(&cdn_key)),
+                ("CDN Path", path.to_owned()),
+                ("CDN Hosts", cdn_hosts.clone()),
+                ("CDN Servers", cdn_servers.clone()),
                 ("Version", version.clone()),
                 ("Tags", tags.clone()),
             ] {
@@ -787,15 +895,52 @@ fn download_all(
     }
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let count = plan.items.len();
+    let done_flag = AtomicBool::new(false);
+    let bytes_done = AtomicU64::new(0);
+    let completed_items = AtomicU64::new(0);
+    let count = plan.items.len() as u64;
+    let bytes_total: u64 = plan
+        .items
+        .iter()
+        .map(|i| i.location.as_ref().map(|l| l.size).unwrap_or(i.size))
+        .sum();
     let mut error = None;
+    progress(Progress {
+        message: "Downloading game files…".into(),
+        completed: 0,
+        total: count,
+        bytes_done: 0,
+        bytes_total,
+    });
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
+        let reporter_done = &done_flag;
+        let reporter_bytes = &bytes_done;
+        let reporter_items = &completed_items;
+        scope.spawn(move || {
+            while !reporter_done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                if reporter_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let done_b = reporter_bytes.load(Ordering::Relaxed).min(bytes_total);
+                let done_i = reporter_items.load(Ordering::Relaxed).min(count);
+                progress(Progress {
+                    message: format!("Downloading ({done_i}/{count} files)…"),
+                    completed: done_i,
+                    total: count,
+                    bytes_done: done_b,
+                    bytes_total,
+                });
+            }
+        });
         for worker in 0..6.min(jobs.len()) {
             let tx = tx.clone();
             let next = &next;
             let failed = &failed;
             let jobs = &jobs;
+            let bytes_done = &bytes_done;
+            let completed_items = &completed_items;
             scope.spawn(move || {
                 loop {
                     if failed.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
@@ -806,44 +951,54 @@ fn download_all(
                         break;
                     };
                     let result = if job.len() == 1 {
-                        plan.cdn.file(&plan.items[job[0]], cancel).map(|_| 1)
+                        plan.cdn
+                            .file_with_bytes(&plan.items[job[0]], cancel, Some(bytes_done))
+                            .map(|_| 1)
                     } else {
-                        download_batch(plan, job, cancel, worker)
+                        download_batch(plan, job, cancel, worker, bytes_done)
                     };
-                    if result.is_err() {
-                        failed.store(true, Ordering::Relaxed);
+                    match &result {
+                        Ok(n) => {
+                            completed_items.fetch_add(*n, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            failed.store(true, Ordering::Relaxed);
+                        }
                     }
                     let _ = tx.send(result);
                 }
             });
         }
         drop(tx);
-        let mut completed = 0;
         for result in rx {
-            match result {
-                Ok(n) => {
-                    completed += n;
-                    progress(Progress {
-                        message: format!("Downloading verified game files ({completed}/{count})…"),
-                        completed,
-                        total: count as u64,
-                    });
-                }
-                Err(e) => {
-                    if error.is_none() {
-                        error = Some(e);
-                    }
+            if let Err(e) = result {
+                if error.is_none() {
+                    error = Some(e);
                 }
             }
         }
+        done_flag.store(true, Ordering::Relaxed);
     });
     cancelled(cancel)?;
     if let Some(error) = error {
         return Err(error);
     }
+    progress(Progress {
+        message: "Download complete. Verifying files…".into(),
+        completed: count,
+        total: count,
+        bytes_done: bytes_total,
+        bytes_total,
+    });
     Ok(())
 }
-fn download_batch(plan: &Plan, job: &[usize], cancel: &AtomicBool, worker: usize) -> Result<u64> {
+fn download_batch(
+    plan: &Plan,
+    job: &[usize],
+    cancel: &AtomicBool,
+    worker: usize,
+    bytes_done: &AtomicU64,
+) -> Result<u64> {
     use std::io::{Seek, SeekFrom};
     let mut missing = Vec::new();
     for i in job {
@@ -854,13 +1009,17 @@ fn download_batch(plan: &Plan, job: &[usize], cancel: &AtomicBool, worker: usize
             .join(format!("{}.encoded", formats::hex(&item.key)));
         if !path.is_file() || formats::verify_file(&path, item.key).is_err() {
             missing.push(*i);
+        } else {
+            let sz = item.location.as_ref().map(|l| l.size).unwrap_or(item.size);
+            bytes_done.fetch_add(sz, Ordering::Relaxed);
         }
     }
     if missing.is_empty() {
         return Ok(job.len() as u64);
     }
     if missing.len() == 1 {
-        plan.cdn.file(&plan.items[missing[0]], cancel)?;
+        plan.cdn
+            .file_with_bytes(&plan.items[missing[0]], cancel, Some(bytes_done))?;
         return Ok(job.len() as u64);
     }
     let first = plan.items[missing[0]].location.as_ref().unwrap();
@@ -887,6 +1046,17 @@ fn download_batch(plan: &Plan, job: &[usize], cancel: &AtomicBool, worker: usize
     let mut output = File::create(&temporary).map_err(|e| e.to_string())?;
     let mut length = 0;
     let mut bytes = [0; 65536];
+    let useful_bytes: u64 = missing
+        .iter()
+        .map(|i| {
+            plan.items[*i]
+                .location
+                .as_ref()
+                .map(|l| l.size)
+                .unwrap_or(0)
+        })
+        .sum();
+    let mut credited = 0u64;
     loop {
         cancelled(cancel)?;
         let n = response.read(&mut bytes).map_err(|e| e.to_string())?;
@@ -894,10 +1064,22 @@ fn download_batch(plan: &Plan, job: &[usize], cancel: &AtomicBool, worker: usize
             break;
         }
         length += n as u64;
+        let target_credit = if range.size > 0 {
+            ((length as u128 * useful_bytes as u128) / range.size as u128) as u64
+        } else {
+            0
+        };
+        if target_credit > credited {
+            bytes_done.fetch_add(target_credit - credited, Ordering::Relaxed);
+            credited = target_credit;
+        }
         if length > range.size {
             return Err("CDN archive range exceeded its expected length.".into());
         }
         output.write_all(&bytes[..n]).map_err(|e| e.to_string())?;
+    }
+    if useful_bytes > credited {
+        bytes_done.fetch_add(useful_bytes - credited, Ordering::Relaxed);
     }
     if length != range.size {
         return Err("CDN archive range was truncated.".into());
@@ -1003,16 +1185,15 @@ fn apply(
         .as_nanos();
     let staging = directory.join(format!("{}-{unique}", formats::hex(&plan.build)));
     fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    let loose_total = plan.loose.len() as u64;
     for (i, file) in plan.loose.iter().enumerate() {
         cancelled(cancel)?;
-        message(
-            progress,
-            format!(
-                "Verifying executable files ({}/{})…",
-                i + 1,
-                plan.loose.len()
-            ),
-        );
+        progress(Progress {
+            message: format!("Verifying executable files ({}/{})…", i + 1, loose_total),
+            completed: i as u64 + 1,
+            total: loose_total,
+            ..Progress::default()
+        });
         let encoded = fs::read(
             plan.cdn
                 .cache
@@ -1033,12 +1214,22 @@ fn apply(
             fs::set_permissions(&path, metadata.permissions()).map_err(|e| e.to_string())?;
         }
     }
+    let storage_total = plan.storage_keys.len() as u64;
+    let mut written_storage = 0u64;
     for item in &plan.items {
         cancelled(cancel)?;
         if !plan.storage_keys.contains(&item.key) {
             continue;
         }
-        message(progress, "Preparing CASC content…");
+        written_storage += 1;
+        if written_storage == 1 || written_storage % 256 == 0 || written_storage == storage_total {
+            progress(Progress {
+                message: format!("Installing game data ({written_storage}/{storage_total})…"),
+                completed: written_storage,
+                total: storage_total,
+                ..Progress::default()
+            });
+        }
         let path = plan
             .cdn
             .cache
@@ -1123,25 +1314,71 @@ fn updater_running(game: &Game) -> bool {
         })
     })
 }
+pub fn uninstall(game: &Game) -> Result<()> {
+    if runner::game_running(game) {
+        return Err(format!("Close {} before uninstalling.", game.name));
+    }
+    if updater_running(game) {
+        return Err(
+            "Close the Windows Battle.net client and its update agent before uninstalling.".into(),
+        );
+    }
+    let root = runner::install_root(game)?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let home = directories::UserDirs::new().and_then(|d| d.home_dir().canonicalize().ok());
+    if root.components().count() < 3 || home.as_deref() == Some(root.as_path()) {
+        return Err("Refusing to uninstall from an unsafe directory path.".into());
+    }
+    let lock_path = root.join(".bnet-linux-update.lock");
+    if lock_path.exists() {
+        let lease = OpenOptions::new()
+            .append(true)
+            .open(&lock_path)
+            .map_err(|e| e.to_string())?;
+        lease
+            .try_lock()
+            .map_err(|_| "An updater is currently modifying this installation.")?;
+        drop(lease);
+    }
+    fs::remove_dir_all(&root).map_err(|e| format!("Could not remove game folder: {e}"))?;
+    runner::record_patch_log(game, "Uninstalled.");
+    Ok(())
+}
 pub fn recover_installation(game: &Game) -> Result<()> {
+    let product = crate::catalog::product(&game.product_code)?;
     let root = crate::catalog::target_root(game)?
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    if !root.join(".bnet-linux-update/transaction.json").exists() {
+    let has_tx = root.join(".bnet-linux-update/transaction.json").exists();
+    let has_build_info = root.join(".build.info").is_file();
+    if !has_tx && !has_build_info {
         return Ok(());
     }
     if runner::game_running(game) {
-        return Err("Close the game before recovering an interrupted patch.".into());
+        if has_tx {
+            return Err("Close the game before recovering an interrupted patch.".into());
+        }
+        return Ok(());
     }
-    let lease = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join(".bnet-linux-update.lock"))
-        .map_err(|e| e.to_string())?;
-    lease
-        .try_lock()
-        .map_err(|_| "An updater is currently modifying the installation.")?;
-    transaction::recover(&root)?;
+    if has_tx {
+        let lease = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(".bnet-linux-update.lock"))
+            .map_err(|e| e.to_string())?;
+        lease
+            .try_lock()
+            .map_err(|_| "An updater is currently modifying the installation.")?;
+        transaction::recover(&root)?;
+    }
+    if has_build_info {
+        install::ensure_flavor_info(&root, product)?;
+        if !product.containerless {
+            let windows = storage::shmem_name(&root, product.data_dir);
+            storage::repair_shmem_path(&root.join(product.data_dir).join("data"), &windows)?;
+        }
+    }
     Ok(())
 }
 pub fn run(
@@ -1442,4 +1679,35 @@ pub fn exercise(game: &Game, directory: &Path, cancel_apply: bool) -> Result<()>
     }
     println!("PASS: source game installation is unchanged");
     Ok(())
+}
+
+#[cfg(test)]
+mod uninstall_tests {
+    use super::*;
+    #[test]
+    fn uninstall_removes_verified_game_folder_and_refuses_non_game_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "bnet-uninstall-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("Warcraft III");
+        let exe = root.join("_retail_/x86_64/Warcraft III.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let game = Game {
+            name: "Warcraft III: Reforged".into(),
+            product_code: "W3".into(),
+            install_dir: root.to_string_lossy().into(),
+            executable: exe.to_string_lossy().into(),
+            ..Game::default()
+        };
+        assert!(uninstall(&game).is_err());
+        fs::write(&exe, b"stub").unwrap();
+        assert!(uninstall(&game).is_ok());
+        assert!(!root.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

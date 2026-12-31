@@ -2,7 +2,7 @@
 //! descriptions; no foreign implementation code is included.
 use crate::{auth::Account, runner};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::{
@@ -25,17 +25,22 @@ pub struct Friend {
 }
 #[derive(Clone)]
 pub struct Message {
+    pub history_id: Option<(u64, u64, u32)>,
     pub peer: Entity,
     pub name: String,
     pub text: String,
     pub outgoing: bool,
 }
 pub enum Event {
+    History(Friend, Vec<Message>, u64),
+    HistoryFailed(Entity, String),
     Avatar(Entity, u32),
     Status(String),
     Connected,
     AccountVerified(Account),
+    OwnedProducts(HashSet<String>),
     SessionRenewed,
+    RefreshFailed(String),
     FriendsLoaded,
     Authorizing,
     Friend(Friend),
@@ -46,7 +51,9 @@ pub enum Event {
     Disconnected,
 }
 pub enum Command {
+    History(Friend, u64, u64),
     Send(Friend, String),
+    RefreshAccount,
     Disconnect,
 }
 pub struct Connection {
@@ -102,18 +109,59 @@ impl Drop for Connection {
     }
 }
 #[derive(Default)]
+pub struct HistoryState {
+    pub loading: bool,
+    pub loaded: bool,
+    pub continuation: u64,
+    pub from: u64,
+    pub older_pages: u64,
+    pub error: Option<String>,
+}
+#[derive(Default)]
+pub struct Refresh {
+    pub started: Option<Instant>,
+    session: bool,
+    library: bool,
+    pub result: Option<Result<()>>,
+}
+impl Refresh {
+    pub fn begin(&mut self) {
+        *self = Self {
+            started: Some(Instant::now()),
+            ..Self::default()
+        };
+    }
+    fn finish(&mut self, result: Result<()>) {
+        if self.started.take().is_some() {
+            self.result = Some(result);
+        }
+    }
+    fn check(&mut self) {
+        if self.session && self.library {
+            self.finish(Ok(()));
+        } else if self.started.is_some_and(|at| at.elapsed() >= Duration::from_secs(40)) {
+            self.finish(Err("Refresh timed out. Press F5 to retry.".into()));
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct State {
+    pub refresh: Refresh,
     pub connection: Option<Connection>,
     pub connected: bool,
     pub friends_loaded: bool,
     pub authorizing: bool,
     pub verified_account: Option<Account>,
+    pub owned_products: HashSet<String>,
+    pub ownership_checked: bool,
     pub last_renewed: Option<Instant>,
     pub error: bool,
     pub status: String,
     pub contacts: Vec<Friend>,
     pub avatars: HashMap<(u64, u64), u32>,
     pub messages: Vec<Message>,
+    pub history: HashMap<(u64, u64), HistoryState>,
     pub selected: Option<Entity>,
     pub draft: String,
     pub open: bool,
@@ -121,6 +169,7 @@ pub struct State {
 }
 impl State {
     pub fn disconnect(&mut self) {
+        self.refresh = Refresh::default();
         if let Some(c) = self.connection.take() {
             let _ = c.commands.send(Command::Disconnect);
         }
@@ -128,15 +177,40 @@ impl State {
         self.friends_loaded = false;
         self.authorizing = false;
         self.verified_account = None;
+        self.owned_products.clear();
+        self.ownership_checked = false;
         self.last_renewed = None;
         self.error = false;
         self.contacts.clear();
         self.avatars.clear();
         self.messages.clear();
+        self.history.clear();
         self.selected = None;
         self.draft.clear();
         self.unread = 0;
         self.status = "Disconnected".into();
+    }
+    pub fn request_history(&mut self, peer: Friend) {
+        if !self.connected {
+            return;
+        }
+        let state = self.history.entry((peer.id.high, peer.id.low)).or_default();
+        if state.loading {
+            return;
+        }
+        if state.from == 0 {
+            state.from = history_now();
+        }
+        if let Some(connection) = &self.connection {
+            if connection
+                .commands
+                .send(Command::History(peer, state.continuation, state.from))
+                .is_ok()
+            {
+                state.loading = true;
+                state.error = None;
+            }
+        }
     }
     pub fn poll(&mut self) -> bool {
         let events: Vec<_> = self
@@ -147,6 +221,36 @@ impl State {
         let needs_another_frame = events.len() == 128;
         for event in events {
             match event {
+                Event::History(peer, messages, continuation) => {
+                    for message in messages {
+                        if !self
+                            .messages
+                            .iter()
+                            .any(|old| old.peer == peer.id && old.history_id == message.history_id)
+                        {
+                            self.messages.push(message);
+                        }
+                    }
+                    self.messages.sort_by_key(|message| {
+                        message
+                            .history_id
+                            .map(|(epoch, position, origin)| (0, epoch, position, origin))
+                            .unwrap_or((1, 0, 0, 0))
+                    });
+                    let state = self.history.entry((peer.id.high, peer.id.low)).or_default();
+                    if state.loaded {
+                        state.older_pages = state.older_pages.saturating_add(1);
+                    }
+                    state.loading = false;
+                    state.loaded = true;
+                    state.error = None;
+                    state.continuation = continuation;
+                }
+                Event::HistoryFailed(peer, error) => {
+                    let state = self.history.entry((peer.high, peer.low)).or_default();
+                    state.loading = false;
+                    state.error = Some(error);
+                }
                 Event::Avatar(id, avatar) => {
                     self.avatars.insert((id.high, id.low), avatar);
                 }
@@ -155,10 +259,28 @@ impl State {
                     self.error = false;
                 }
                 Event::AccountVerified(account) => self.verified_account = Some(account),
+                Event::OwnedProducts(products) => {
+                    self.owned_products = products;
+                    self.ownership_checked = true;
+                    self.refresh.library = true;
+                    self.refresh.check();
+                }
                 Event::FriendsLoaded => self.friends_loaded = true,
                 Event::Authorizing => self.authorizing = true,
-                Event::SessionRenewed => self.last_renewed = Some(Instant::now()),
+                Event::SessionRenewed => {
+                    self.last_renewed = Some(Instant::now());
+                    self.refresh.session = true;
+                    self.refresh.check();
+                }
+                Event::RefreshFailed(error) => {
+                    self.refresh.finish(Err(error.clone()));
+                    self.status = error;
+                }
                 Event::Connected => {
+                    if self.refresh.started.is_some() {
+                        self.refresh.begin();
+                    }
+                    self.history.clear();
                     self.friends_loaded = false;
                     self.authorizing = false;
                     self.connected = true;
@@ -200,6 +322,13 @@ impl State {
                     self.error = true;
                 }
                 Event::Disconnected => {
+                    self.refresh.finish(Err(if self.error { self.status.clone() } else {
+                        "Connection closed during refresh. Press F5 to reconnect.".into()
+                    }));
+                    for state in self.history.values_mut().filter(|state| state.loading) {
+                        state.loading = false;
+                        state.error = Some("Reconnect to load conversation history.".into());
+                    }
                     self.friends_loaded = false;
                     self.authorizing = false;
                     self.connected = false;
@@ -207,8 +336,24 @@ impl State {
                 }
             }
         }
-        if self.messages.len() > 1000 {
-            self.messages.drain(..self.messages.len() - 1000);
+        // Leave time for the user to finish MFA. The connection worker enforces
+        // its own sign-in deadline and drops the helper on cancellation.
+        if !self.authorizing {
+            self.refresh.check();
+        }
+        if self.connected {
+            if let Some(peer) = self
+                .selected
+                .and_then(|id| self.contacts.iter().find(|friend| friend.id == id))
+                .cloned()
+            {
+                if !self.history.contains_key(&(peer.id.high, peer.id.low)) {
+                    self.request_history(peer);
+                }
+            }
+        }
+        if self.messages.len() > 50_000 {
+            self.messages.drain(..self.messages.len() - 50_000);
         }
         needs_another_frame
     }
@@ -361,9 +506,11 @@ const EXPORTS: [&str; 5] = [
     "bnet.protocol.notification.NotificationListener",
 ];
 enum Pending {
+    History(Friend, u64, Instant),
     Connect,
     Auth,
     Friends,
+    AccountState(Instant),
     Renewal,
     Presence(Entity),
     Send(Message),
@@ -551,6 +698,72 @@ fn run_connection(
         }
         match commands.try_recv() {
             Ok(Command::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Ok(Command::RefreshAccount) => {
+                if connected {
+                    if let Some((own_id, _)) = &own_account {
+                        next_renewal = Instant::now();
+                        if !wire.bindless {
+                            emit(Event::RefreshFailed("Library sync is unavailable on this connection. Reconnect to retry.".into()));
+                        } else if !wire
+                                .pending
+                                .values()
+                                .any(|p| matches!(p, Pending::AccountState(_)))
+                        {
+                            request_account_state(&mut wire, *own_id)?;
+                        }
+                        if !names.contains(own_id) {
+                            names.push_front(*own_id);
+                        }
+                    }
+                    for id in &portraits {
+                        if !names.contains(id) {
+                            names.push_back(*id);
+                        }
+                    }
+                }
+            }
+            Ok(Command::History(peer, continuation, from)) => {
+                if !connected || !wire.bindless {
+                    emit(Event::HistoryFailed(
+                        peer.id,
+                        "Conversation history is unavailable on this connection.".into(),
+                    ));
+                } else if wire
+                    .pending
+                    .values()
+                    .filter(|pending| matches!(pending, Pending::History(..)))
+                    .count()
+                    >= 8
+                {
+                    emit(Event::HistoryFailed(
+                        peer.id,
+                        "History is busy. Please retry.".into(),
+                    ));
+                } else {
+                    let mut request = Vec::new();
+                    number(1, peer.id.low, &mut request);
+                    let mut options = Vec::new();
+                    number(
+                        1,
+                        if from == 0 { history_now() } else { from },
+                        &mut options,
+                    );
+                    number(2, 0, &mut options);
+                    number(3, 50, &mut options);
+                    number(4, 0, &mut options);
+                    bytes(2, &options, &mut request);
+                    if continuation != 0 {
+                        number(4, continuation, &mut request);
+                    }
+                    wire.request(
+                        // Whisper v2 OriginalHash; the live gateway rejects NameHash with 3010.
+                        0xFEE1AA14,
+                        3,
+                        &request,
+                        Some(Pending::History(peer, continuation, Instant::now())),
+                    )?;
+                }
+            }
             Ok(Command::Send(to, body)) => {
                 if !connected {
                     return Err("Chat is not connected".into());
@@ -572,6 +785,7 @@ fn run_connection(
                     1,
                     &notification,
                     Some(Pending::Send(Message {
+                        history_id: None,
                         peer: to.id,
                         name: to.name,
                         text: body,
@@ -581,6 +795,22 @@ fn run_connection(
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
+        wire.pending.retain(|_, pending| {
+            if matches!(pending, Pending::AccountState(started) if started.elapsed() >= Duration::from_secs(20)) {
+                emit(Event::RefreshFailed("Game library timed out. Press F5 to retry.".into()));
+                return false;
+            }
+            if let Pending::History(peer, _, started) = pending {
+                if started.elapsed() > Duration::from_secs(15) {
+                    emit(Event::HistoryFailed(
+                        peer.id,
+                        "History request timed out. Retry to load older messages.".into(),
+                    ));
+                    return false;
+                }
+            }
+            true
+        });
         if connected && Instant::now() >= next_profile_refresh {
             for id in &portraits {
                 if !names.contains(id) {
@@ -614,12 +844,17 @@ fn run_connection(
             wire.request(services[3], 4, &query, Some(Pending::Presence(id)))?;
         }
         if let Some(rx) = &auth {
-            if let Ok(ticket) = rx.try_recv() {
-                let ticket = ticket?;
+            let reply = match rx.try_recv() {
+                Ok(ticket) => Some(ticket?),
+                Err(mpsc::TryRecvError::Disconnected) => return Err("Sign-in helper stopped. Reconnect to try again.".into()),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(ticket) = reply {
                 let mut body = Zeroizing::new(Vec::new());
                 bytes(1, ticket.expose().as_bytes(), &mut body);
                 wire.request(services[0], 7, &body, Some(Pending::Auth))?;
                 auth = None;
+                deadline = Instant::now() + Duration::from_secs(30);
             }
         }
         if !connected && Instant::now() > deadline {
@@ -630,7 +865,7 @@ fn run_connection(
                 .retain(|_, pending| !matches!(pending, Pending::Renewal));
             renewal_started = None;
             next_renewal = Instant::now() + Duration::from_secs(300);
-            emit(Event::Status(
+            emit(Event::RefreshFailed(
                 "Session refresh timed out; it will retry automatically.".into(),
             ));
         }
@@ -705,11 +940,23 @@ fn run_connection(
             if service == 254 || response_flag {
                 let pending = wire.pending.remove(&token);
                 if status != 0 {
+                    if let Some(Pending::History(peer, _, _)) = &pending {
+                        emit(Event::HistoryFailed(
+                            peer.id,
+                            format!(
+                                "Blizzard could not return conversation history (code {status})."
+                            ),
+                        ));
+                        continue;
+                    }
                     if matches!(pending, Some(Pending::Renewal)) {
                         renewal_started = None;
-                        emit(Event::Status(format!(
-                            "Connected; session renewal was rejected (code {status})."
-                        )));
+                        next_renewal = Instant::now() + Duration::from_secs(300);
+                        emit(Event::RefreshFailed(format!("Session renewal rejected (code {status}). Sign in again.")));
+                        continue;
+                    }
+                    if matches!(pending, Some(Pending::AccountState(_))) {
+                        emit(Event::RefreshFailed(format!("Game library request rejected (code {status}). Press F5 to retry.")));
                         continue;
                     }
                     if matches!(pending, Some(Pending::Auth))
@@ -765,12 +1012,23 @@ fn run_connection(
                     }
                     Some(Pending::Renewal) => {
                         renewal_started = None;
-                        let credential = Zeroizing::new(blob(&body, 1)?.to_vec());
+                        let Ok(bytes) = blob(&body, 1) else {
+                            emit(Event::RefreshFailed("Invalid session renewal response. Sign in again.".into()));
+                            continue;
+                        };
+                        let credential = Zeroizing::new(bytes.to_vec());
                         if let Some((_, profile)) = &own_account {
                             match crate::session::save(region, profile, &credential) {
                                 Ok(()) => emit(Event::SessionRenewed),
-                                Err(error) => emit(Event::Status(error)),
+                                Err(error) => emit(Event::RefreshFailed(error)),
                             }
+                        }
+                    }
+                    Some(Pending::History(peer, requested_cursor, _)) => {
+                        let own = own_account.as_ref().map(|(id, _)| id.low).unwrap_or(0);
+                        match decode_history(&body, &peer, own) {
+                            Ok((messages, cursor)) => emit(Event::History(peer, messages, if cursor == requested_cursor { 0 } else { cursor })),
+                            Err(_) => emit(Event::HistoryFailed(peer.id, "Blizzard returned an invalid history response. Retry to load messages.".into())),
                         }
                     }
                     Some(Pending::Friends) => {
@@ -784,6 +1042,12 @@ fn run_connection(
                             }
                         }
                         emit(Event::FriendsLoaded);
+                    }
+                    Some(Pending::AccountState(_)) => {
+                        match decode_owned_products(&body) {
+                            Ok(products) => emit(Event::OwnedProducts(products)),
+                            Err(_) => emit(Event::RefreshFailed("Could not read Battle.net licenses. Press F5 to retry.".into())),
+                        }
                     }
                     Some(Pending::Presence(id)) => {
                         for field in fields(&body)?.iter().filter(|f| f.id == 2) {
@@ -835,6 +1099,11 @@ fn run_connection(
                         let mut request = Vec::new();
                         number(2, 1, &mut request);
                         wire.request(services[1], 1, &request, Some(Pending::Friends))?;
+                        if wire.bindless {
+                            request_account_state(&mut wire, id)?;
+                        } else {
+                            emit(Event::RefreshFailed("Library sync is unavailable on this connection.".into()));
+                        }
                     }
                     (2, 3) => {
                         if text(&body, 2)? != "web_auth_url" {
@@ -911,6 +1180,7 @@ fn run_connection(
                             }
                             if let Some(text) = message {
                                 emit(Event::Received(Message {
+                                    history_id: None,
                                     peer,
                                     name: text_name(&body)?,
                                     text,
@@ -1100,5 +1370,291 @@ mod avatar_tests {
         ] {
             assert_eq!(presence_avatar(&f), None);
         }
+    }
+}
+
+fn decode_history(body: &[u8], peer: &Friend, own: u64) -> Result<(Vec<Message>, u64)> {
+    let mut messages = Vec::new();
+    for field in fields(body)?
+        .into_iter()
+        .filter(|field| field.id == 1)
+        .take(200)
+    {
+        let sender = num(field.data, 2)?;
+        let receiver = num(field.data, 3)?;
+        if own == 0
+            || !((sender == own && receiver == peer.id.low)
+                || (sender == peer.id.low && receiver == own))
+        {
+            continue;
+        }
+        let id = blob(field.data, 1)?;
+        let epoch = num(id, 1)?;
+        let position = num(id, 2)?;
+        if epoch == 0 && position == 0 {
+            return Err("History message has no ID".into());
+        }
+        let content = text(field.data, 5)?;
+        if content.len() > 4096 {
+            return Err("Oversized history message".into());
+        }
+        messages.push(Message {
+            history_id: Some((
+                epoch,
+                position,
+                u32::try_from(num(id, 3)?).map_err(|_| "Invalid message origin")?,
+            )),
+            peer: peer.id,
+            name: peer.name.clone(),
+            text: content,
+            outgoing: sender == own,
+        });
+    }
+    Ok((messages, num(body, 2)?))
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    fn whisper(sender: u64, receiver: u64, position: u64, content: &str) -> Vec<u8> {
+        let mut id = Vec::new();
+        number(1, 100, &mut id);
+        number(2, position, &mut id);
+        number(3, 1, &mut id);
+        let mut row = Vec::new();
+        bytes(1, &id, &mut row);
+        number(2, sender, &mut row);
+        number(3, receiver, &mut row);
+        bytes(5, content.as_bytes(), &mut row);
+        row
+    }
+    #[test]
+    fn history_preserves_direction_ids_and_cursor_and_rejects_unrelated_accounts() {
+        let peer = Friend {
+            id: Entity { high: 1, low: 22 },
+            name: "Sample".into(),
+        };
+        let mut response = Vec::new();
+        for row in [
+            whisper(11, 22, 3, "outgoing"),
+            whisper(22, 11, 2, "incoming"),
+            whisper(33, 11, 1, "unrelated"),
+        ] {
+            bytes(1, &row, &mut response);
+        }
+        number(2, 99, &mut response);
+        let (messages, cursor) = decode_history(&response, &peer, 11).unwrap();
+        assert_eq!(cursor, 99);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].outgoing);
+        assert!(!messages[1].outgoing);
+        assert_eq!(messages[1].history_id, Some((100, 2, 1)));
+        assert!(decode_history(&response, &peer, 0).unwrap().0.is_empty());
+    }
+    #[test]
+    fn overlapping_history_pages_deduplicate_ids_and_keep_repeated_text() {
+        let (commands, _rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let mut state = State::default();
+        state.connection = Some(Connection {
+            commands,
+            events,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let peer = Friend {
+            id: Entity { high: 1, low: 22 },
+            name: "Sample".into(),
+        };
+        let message = |position| Message {
+            history_id: Some((100, position, 1)),
+            peer: peer.id,
+            name: peer.name.clone(),
+            text: "same text".into(),
+            outgoing: false,
+        };
+        tx.send(Event::History(
+            peer.clone(),
+            vec![message(3), message(2)],
+            99,
+        ))
+        .unwrap();
+        tx.send(Event::History(
+            peer.clone(),
+            vec![message(2), message(1)],
+            0,
+        ))
+        .unwrap();
+        state.poll();
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(state.messages[0].history_id, Some((100, 1, 1)));
+        assert_eq!(state.history[&(1, 22)].continuation, 0);
+        tx.send(Event::HistoryFailed(peer.id, "retry".into()))
+            .unwrap();
+        state.poll();
+        assert!(state.history[&(1, 22)].error.is_some());
+    }
+}
+
+fn history_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
+fn request_account_state(wire: &mut Wire, own_id: Entity) -> Result<()> {
+    let mut request = Vec::new();
+    bytes(1, &encode_entity(own_id), &mut request);
+    let mut options = Vec::new();
+    number(2, 1, &mut options); // field_account_level_info
+    number(6, 1, &mut options); // field_game_level_info
+    number(7, 1, &mut options); // field_game_status
+    number(8, 1, &mut options); // field_game_accounts
+    bytes(10, &options, &mut request);
+    wire.request(
+        hash("bnet.protocol.account.AccountService"),
+        30,
+        &request,
+        Some(Pending::AccountState(Instant::now())),
+    )
+}
+fn decode_program(program: u32) -> String {
+    program
+        .to_be_bytes()
+        .into_iter()
+        .filter(|&b| b != 0 && b.is_ascii_alphanumeric())
+        .map(|b| b as char)
+        .collect()
+}
+fn decode_owned_products(body: &[u8]) -> Result<HashSet<String>> {
+    let mut owned = HashSet::new();
+    let state = blob(body, 1)?;
+    if state.is_empty() {
+        return Ok(owned);
+    }
+    for entry in fields(state)?.into_iter().filter(|f| f.id == 5) {
+        let info = entry.data;
+        // Live Battle.net AccountState.game_level_info uses field 9 (fixed32) for program FourCC,
+        // field 3 for is_trial, field 4/5 for lifetime/owned flags, and field 10 for AccountLicense.
+        let program = decode_program(num(info, 9)? as u32);
+        if program.is_empty() {
+            continue;
+        }
+        let is_trial = num(info, 3)? != 0;
+        let has_owned_flag = num(info, 4)? != 0 || num(info, 5)? != 0;
+        let has_license = fields(info)?.iter().any(|f| f.id == 10);
+        if !is_trial && (has_owned_flag || has_license) {
+            for product in crate::catalog::PRODUCTS {
+                if product.code.eq_ignore_ascii_case(&program)
+                    || product.auth_code.eq_ignore_ascii_case(&program)
+                {
+                    owned.insert(product.code.to_owned());
+                }
+            }
+        }
+    }
+    Ok(owned)
+}
+#[cfg(test)]
+mod account_state_tests {
+    use super::*;
+    fn game_level_info(
+        program: u32,
+        is_trial: bool,
+        owned_flag: bool,
+        license_id: Option<u32>,
+    ) -> Vec<u8> {
+        let mut info = Vec::new();
+        if is_trial {
+            number(3, 1, &mut info);
+        }
+        if owned_flag {
+            number(5, 1, &mut info);
+        }
+        fixed(9, program as u64, 4, &mut info);
+        if let Some(id) = license_id {
+            let mut license = Vec::new();
+            number(1, id as u64, &mut license);
+            bytes(10, &license, &mut info);
+        }
+        info
+    }
+    #[test]
+    fn decodes_owned_programs_and_excludes_unlicensed_trials() {
+        assert_eq!(decode_program(0x0000_5733), "W3");
+        assert_eq!(decode_program(0x0057_6f57), "WoW");
+        assert_eq!(decode_program(0x4865_726f), "Hero");
+        let mut state = Vec::new();
+        bytes(
+            5,
+            &game_level_info(0x0000_5733, false, true, Some(960980)),
+            &mut state,
+        ); // W3 owned
+        bytes(
+            5,
+            &game_level_info(0x0000_4433, false, false, None),
+            &mut state,
+        ); // D3 unlicensed
+        bytes(
+            5,
+            &game_level_info(0x0046_656e, true, false, None),
+            &mut state,
+        ); // Fen trial only
+        bytes(
+            5,
+            &game_level_info(0x004f_5349, false, true, Some(53736)),
+            &mut state,
+        ); // OSI owned
+        bytes(
+            5,
+            &game_level_info(0x0000_5331, false, false, Some(17019)),
+            &mut state,
+        ); // S1 Remastered license
+        let mut response = Vec::new();
+        bytes(1, &state, &mut response);
+        let owned = decode_owned_products(&response).unwrap();
+        assert!(owned.contains("W3"));
+        assert!(owned.contains("OSI"));
+        assert!(owned.contains("S1"));
+        assert!(!owned.contains("D3"));
+        assert!(!owned.contains("Fen"));
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_requires_session_and_licenses_in_either_order() {
+        for session_first in [false, true] {
+            let mut state = Refresh::default();
+            state.begin();
+            state.session = session_first;
+            state.library = !session_first;
+            state.check();
+            assert!(state.result.is_none());
+            state.session = true;
+            state.library = true;
+            state.check();
+            assert_eq!(state.result.take(), Some(Ok(())));
+            assert!(state.started.is_none());
+        }
+    }
+
+    #[test]
+    fn timeout_allows_retry_and_late_success_cannot_mask_a_failure() {
+        let mut state = Refresh::default();
+        state.begin();
+        state.started = Some(Instant::now() - Duration::from_secs(41));
+        state.check();
+        assert!(matches!(state.result, Some(Err(_))));
+        state.begin();
+        assert!(state.result.is_none());
+        state.finish(Err("rejected".into()));
+        state.session = true;
+        state.library = true;
+        state.check();
+        assert_eq!(state.result, Some(Err("rejected".into())));
     }
 }

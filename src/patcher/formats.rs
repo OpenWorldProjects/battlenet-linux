@@ -505,3 +505,148 @@ pub fn verify_reader(mut file: impl std::io::Read, length: u64, expected: Key) -
     }
     Ok(())
 }
+/// Validate a Blizzard patch manifest (raw MD5, BLTE, or TACT PA v1/v2 with header + block hashes).
+pub fn verify_patch_file(path: &std::path::Path, expected: Key) -> Result<()> {
+    let length = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if length > 256 * 1024 * 1024 {
+        return Err("Patch manifest exceeds supported size.".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    verify_patch_bytes(&bytes, expected)
+}
+pub fn verify_patch_bytes(bytes: &[u8], expected: Key) -> Result<()> {
+    if hash(bytes) == expected {
+        return Ok(());
+    }
+    if bytes.starts_with(b"BLTE") {
+        return verify_reader(bytes, bytes.len() as u64, expected);
+    }
+    if bytes.len() < 10 || &bytes[..2] != b"PA" {
+        return Err("Patch-manifest checksum mismatch.".into());
+    }
+    let mut r = Reader::new(bytes);
+    r.take(2)?;
+    let version = r.be(1)?;
+    if !(1..=2).contains(&version) {
+        return Err("Unsupported patch-manifest version.".into());
+    }
+    let file_key_size = r.be(1)? as usize;
+    let old_key_size = r.be(1)? as usize;
+    let patch_key_size = r.be(1)? as usize;
+    let _block_size_bits = r.be(1)?;
+    let block_count = r.be(2)? as usize;
+    let flags = r.be(1)? as u8;
+    if file_key_size == 0
+        || file_key_size > 16
+        || old_key_size > 16
+        || patch_key_size > 16
+        || block_count == 0
+        || block_count > 65535
+    {
+        return Err("Invalid patch-manifest header.".into());
+    }
+    if flags & 2 != 0 {
+        // Extended encoding block: content key, encoding key, decoded/encoded sizes, espec string.
+        r.take(file_key_size * 2 + 8)?;
+        let espec_len = r.be(1)? as usize;
+        r.take(espec_len)?;
+    }
+    let mut blocks = Vec::with_capacity(block_count);
+    for _ in 0..block_count {
+        r.take(file_key_size)?;
+        let block_md5: Key = r.take(16)?.try_into().unwrap();
+        let offset = r.be(4)? as usize;
+        blocks.push((offset, block_md5));
+    }
+    let header_end = r.pos;
+    if hash(&bytes[..header_end]) != expected {
+        return Err("Patch-manifest checksum mismatch.".into());
+    }
+    if blocks[0].0 != header_end {
+        return Err("Invalid patch-manifest block layout.".into());
+    }
+    let entry_fixed = 1 + file_key_size + 5;
+    let patch_stride = old_key_size + 5 + patch_key_size + 4 + 1;
+    for (index, &(offset, block_md5)) in blocks.iter().enumerate() {
+        let end = blocks.get(index + 1).map(|b| b.0).unwrap_or(bytes.len());
+        if end < offset || end > bytes.len() {
+            return Err("Truncated patch-manifest block.".into());
+        }
+        let block = &bytes[offset..end];
+        if hash(block) == block_md5 {
+            continue;
+        }
+        // Multi-block PA manifests zero-pad blocks to 1 << block_size_bits; block_md5 covers
+        // the encoded patch entries up to the 0x00 terminator (excluding trailing zero padding).
+        let mut p = 0usize;
+        while p < block.len() {
+            let n = block[p] as usize;
+            if n == 0 {
+                break;
+            }
+            let step = entry_fixed
+                .checked_add(n.checked_mul(patch_stride).ok_or("Invalid PA entry.")?)
+                .ok_or("Invalid PA entry.")?;
+            let next = p.checked_add(step).ok_or("Truncated PA block.")?;
+            if next > block.len() {
+                return Err("Truncated patch-manifest block.".into());
+            }
+            p = next;
+        }
+        let padding_zero = block[p..].iter().all(|&b| b == 0);
+        let payload_matches = hash(&block[..p]) == block_md5
+            || (p < block.len() && hash(&block[..p + 1]) == block_md5);
+        if !padding_zero || !payload_matches {
+            return Err("Patch-manifest block checksum mismatch.".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    #[test]
+    fn verifies_pa_v2_header_and_padded_blocks() {
+        let mut block = Vec::new();
+        // One entry with 1 patch: n=1, file_key(16), size(5), old_key(16), old_size(5), patch_key(16), patch_size(4), idx(1)
+        block.push(1);
+        block.extend_from_slice(&[0xaa; 16]);
+        block.extend_from_slice(&[0, 0, 0, 0, 10]);
+        block.extend_from_slice(&[0xbb; 16]);
+        block.extend_from_slice(&[0, 0, 0, 0, 10]);
+        block.extend_from_slice(&[0xcc; 16]);
+        block.extend_from_slice(&12u32.to_be_bytes());
+        block.push(0);
+        let block_md5 = hash(&block);
+        block.extend_from_slice(&[0u8; 32]); // zero padding to block boundary
+        let mut header = Vec::new();
+        header.extend_from_slice(b"PA");
+        header.push(2); // version
+        header.push(16); // file_key_size
+        header.push(16); // old_key_size
+        header.push(16); // patch_key_size
+        header.push(16); // block_size_bits
+        header.extend_from_slice(&1u16.to_be_bytes()); // block_count
+        header.push(2); // flags: extended encoding info
+        header.extend_from_slice(&[0x11; 16]); // enc ckey
+        header.extend_from_slice(&[0x22; 16]); // enc ekey
+        header.extend_from_slice(&100u32.to_be_bytes()); // enc decoded size
+        header.extend_from_slice(&90u32.to_be_bytes()); // enc encoded size
+        header.push(1); // espec len
+        header.push(b'n'); // espec
+        let offset = (header.len() + 16 + 16 + 4) as u32;
+        header.extend_from_slice(&[0x33; 16]); // last file key
+        header.extend_from_slice(&block_md5);
+        header.extend_from_slice(&offset.to_be_bytes());
+        let expected = hash(&header);
+        let mut pa = header;
+        pa.extend_from_slice(&block);
+        assert!(verify_patch_bytes(&pa, expected).is_ok());
+        let mut corrupt_pad = pa.clone();
+        *corrupt_pad.last_mut().unwrap() = 1;
+        assert!(verify_patch_bytes(&corrupt_pad, expected).is_err());
+        let mut corrupt_header = pa;
+        corrupt_header[10] ^= 1;
+        assert!(verify_patch_bytes(&corrupt_header, expected).is_err());
+    }
+}

@@ -36,17 +36,60 @@ fn read_config(game: &Game, cancel: &AtomicBool) -> Result<(Vec<String>, Vec<Str
     {
         return Err("Invalid product-config path.".into());
     }
-    let bytes = client
-        .get(format!(
-            "https://eu.cdn.blizzard.com/{path}/{}/{}/{hash}",
-            &hash[..2],
-            &hash[2..4]
-        ))
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .map_err(|e| e.to_string())?;
+    let mut hosts = Vec::new();
+    if let Some(servers) = cdn.get("Servers") {
+        for server in servers.split_whitespace() {
+            if let Ok(mut url) = url::Url::parse(server) {
+                url.set_query(None);
+                if url.scheme() == "https"
+                    && url
+                        .host_str()
+                        .is_some_and(|h| h.ends_with(".blizzard.com") || h.ends_with(".battle.net"))
+                {
+                    hosts.push(url.as_str().trim_end_matches('/').to_owned());
+                }
+            }
+        }
+    }
+    if let Some(raw_hosts) = cdn.get("Hosts") {
+        for host in raw_hosts.split_whitespace() {
+            if host.ends_with(".blizzard.com") || host.ends_with(".battle.net") {
+                let host = if host == "level3.blizzard.com" {
+                    "level3.ssl.blizzard.com"
+                } else {
+                    host
+                };
+                hosts.push(format!("https://{host}"));
+            }
+        }
+    }
+    let fallback = match game.region.as_str() {
+        "US" => "https://us.cdn.blizzard.com",
+        "KR" => "https://kr.cdn.blizzard.com",
+        _ => "https://eu.cdn.blizzard.com",
+    };
+    hosts.push(fallback.into());
+    hosts.sort();
+    hosts.dedup();
+    let mut bytes = None;
+    let mut last_error = "No CDN hosts available.".to_owned();
+    for host in &hosts {
+        let url = format!("{host}/{path}/{}/{}/{hash}", &hash[..2], &hash[2..4]);
+        match client
+            .get(url)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+        {
+            Ok(data) => {
+                bytes = Some(data);
+                break;
+            }
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    let bytes =
+        bytes.ok_or_else(|| format!("Could not download product configuration: {last_error}"))?;
     if bytes.len() > 8 * 1024 * 1024 || formats::hash(&bytes) != expected {
         return Err("Product-configuration checksum mismatch.".into());
     }
@@ -78,6 +121,19 @@ fn read_config(game: &Game, cancel: &AtomicBool) -> Result<(Vec<String>, Vec<Str
     let locales = list(&all["supported_locales"]);
     Ok((tags, locales))
 }
+pub(super) fn ensure_flavor_info(root: &std::path::Path, product: &catalog::Product) -> Result<()> {
+    if product.game_dir.is_empty() {
+        return Ok(());
+    }
+    let dir = root.join(product.game_dir);
+    let path = dir.join(".flavor.info");
+    let expected = format!("Product Flavor!STRING:0\n{}\n", product.slug);
+    if fs::read_to_string(&path).ok().as_deref() == Some(expected.as_str()) {
+        return Ok(());
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    storage::atomic_write(&path, expected.as_bytes())
+}
 pub(super) fn prepare(game: &Game, cancel: &AtomicBool) -> Result<PathBuf> {
     let product = catalog::product(&game.product_code)?;
     let root = catalog::target_root(game)?;
@@ -98,12 +154,13 @@ pub(super) fn prepare(game: &Game, cancel: &AtomicBool) -> Result<PathBuf> {
             fs::File::open("/dev/urandom")
                 .and_then(|mut f| f.read_exact(&mut base))
                 .map_err(|e| e.to_string())?;
-            let windows = format!(
-                "Z:{}\\.bnet-linux-container\\data\\index",
-                root.to_string_lossy().replace('/', "\\")
-            );
+            let windows = storage::shmem_name(&root, ".bnet-linux-container");
             storage::initialize(&data.join("data"), &windows, base)?;
+        } else {
+            let windows = storage::shmem_name(&root, product.data_dir);
+            storage::repair_shmem_path(&root.join(product.data_dir).join("data"), &windows)?;
         }
+        ensure_flavor_info(&root, product)?;
         return Ok(root);
     }
     let marker = root.join(".bnet-linux-install.json");
@@ -128,7 +185,7 @@ pub(super) fn prepare(game: &Game, cancel: &AtomicBool) -> Result<PathBuf> {
             .map_err(|e| e.to_string())?;
         let common = format!("{} {}?", tags.join(" "), game.region);
         let tags = format!(
-            "{common} {} speech?:{common} {} text?",
+            "{common} {} speech? base?:{common} {} text? base?",
             game.locale, game.locale
         );
         let info = format!(
@@ -170,15 +227,13 @@ pub(super) fn prepare(game: &Game, cancel: &AtomicBool) -> Result<PathBuf> {
     for name in ["data", "config", "indices"] {
         fs::create_dir_all(data.join(name)).map_err(|e| e.to_string())?;
     }
-    let windows = format!(
-        "Z:{}\\{}\\data\\index",
-        root.to_string_lossy().replace('/', "\\"),
-        if product.containerless {
-            ".bnet-linux-container"
-        } else {
-            product.data_dir
-        }
-    );
+    let data_dir = if product.containerless {
+        ".bnet-linux-container"
+    } else {
+        product.data_dir
+    };
+    let windows = storage::shmem_name(&root, data_dir);
     storage::initialize(&data.join("data"), &windows, claim.base)?;
+    ensure_flavor_info(&root, product)?;
     Ok(root)
 }

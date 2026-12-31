@@ -636,7 +636,9 @@ fn main() {
             }
         });
         gtk::glib::timeout_add_local_once(std::time::Duration::from_secs(20), finish_window);
-    } else if chat_mode && !args.iter().any(|a| a == "--startup-check") {
+    } else if (chat_mode || (!account_mode && argument("--session-dir").is_some()))
+        && !args.iter().any(|a| a == "--startup-check")
+    {
         // Give the shared session time to return a ticket without flashing a
         // second window. Show the official login only if interaction is needed.
         let pending = ticket.clone();

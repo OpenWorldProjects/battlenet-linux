@@ -56,6 +56,29 @@ pub extern "system" fn mainCRTStartup() -> ! {
     unsafe {
         let mut module = [0u16; 512];
         let n = GetModuleFileNameW(core::ptr::null_mut(), module.as_mut_ptr(), 512) as usize;
+        let warcraft = r"\x86_64\Warcraft III.exe";
+        if n > warcraft.len()
+            && module[n - warcraft.len()..n]
+                .iter()
+                .copied()
+                .eq(warcraft.encode_utf16())
+        {
+            let mut cwd = [0u16; 512];
+            let len = GetCurrentDirectoryW(512, cwd.as_mut_ptr()) as usize;
+            if cwd[..len] != module[..n - warcraft.len()] {
+                ExitProcess(54);
+            }
+            let cmd = GetCommandLineW();
+            for (suffix, status) in [("\" -launch\0", 48), ("\" -launch -windowmode windowedfullscreen\0", 49)] {
+                let expected = core::iter::once(34u16)
+                    .chain(module[..n].iter().copied())
+                    .chain(suffix.encode_utf16());
+                if expected.enumerate().all(|(i, c)| *cmd.add(i) == c) {
+                    ExitProcess(status);
+                }
+            }
+            ExitProcess(54);
+        }
         let ending: [u16; 29] = {
             let mut out = [0; 29];
             let text = b"Support64\\SC2Switcher_x64.exe";

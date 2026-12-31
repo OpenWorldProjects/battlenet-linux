@@ -9,7 +9,7 @@ This is an independent, unofficial project. It is still in development; see the 
 ## Features
 
 - Blizzard-managed sign-in with remembered sessions and server-issued renewal credentials.
-- Friends sidebar, account and friend avatars, centered contact search, and direct messages.
+- Friends sidebar, account and friend avatars, contact search, direct messages, and retrieval of retained conversation history.
 - Game discovery, folder/executable pickers, and Wine/Proton configuration.
 - Native installation and patching from Blizzard's CDN, with background version checks, cancellation, and interrupted-update recovery.
 - An in-app game catalogue with featured slides and links to Blizzard's store.
@@ -29,6 +29,8 @@ This is an independent, unofficial project. It is still in development; see the 
 Screenshots use a preview account and sample contacts. Portraits and game artwork belong to Blizzard; see [asset sources](assets/SOURCES.md).
 
 [View the ultrawide launcher preview](docs/screenshots/ultrawide.png).
+
+![Conversation preview with synthetic messages](docs/screenshots/chat.png)
 
 ## Install locally
 
@@ -55,11 +57,11 @@ For StarCraft II, select its installation folder or `Support64/SC2Switcher_x64.e
 
 ## What is verified
 
-StarCraft II sign-in and online launch have worked locally with Windows Battle.net closed. Chat authorization, friend loading, and avatars have been confirmed locally. No private test messages were sent, so end-to-end message delivery remains unverified. Credential renewal is implemented; long-term expiry and revocation need broader testing.
+StarCraft II sign-in and online launch have worked locally with Windows Battle.net closed. Chat authorization, friend loading, and avatars have been confirmed locally. Server history requests succeed, but returned empty responses for current contacts; older retained messages and pagination are implemented and tested with synthetic data, not yet verified against a nonempty live history. No private test messages were sent, so end-to-end message delivery remains unverified. Credential renewal is implemented; long-term expiry and revocation need broader testing.
 
 Adapters also exist for StarCraft: Remastered, Heroes of the Storm, Overwatch, Warcraft I/II Remastered, Warcraft III, WoW editions, Hearthstone, and Diablo II/III/IV. These additional adapters have **not** been validated by downloading and launching each game. Compilation does not establish game or anti-cheat compatibility.
 
-The shop is a curated catalogue, with purchases completed on Blizzard's site. Live pricing, balance, checkout, group chat, historical message synchronization, and account entitlement lookup are not implemented. Installing files does not grant a license or subscription. **BUY** and **SUBSCRIBE** describe the product requirement, not verified ownership: purchases do not automatically change these buttons yet. Existing owners can use **Install with existing access** in Game settings. Refresh session renews the connection; it does not query purchases.
+The shop is a curated catalogue, with purchases completed on Blizzard's site. Live pricing, balance, checkout, group chat and account entitlement lookup are not implemented. Installing files does not grant a license or subscription. **BUY** and **SUBSCRIBE** describe the product requirement, not verified ownership: purchases do not automatically change these buttons yet. Existing owners can use **Install with existing access** in Game settings. Refresh session renews the connection; it does not query purchases.
 
 The launcher adapts to ultrawide desktops. **An SC2 gameplay ultrawide patch is not implemented**; launcher layout changes do not remove the game's aspect-ratio limit.
 

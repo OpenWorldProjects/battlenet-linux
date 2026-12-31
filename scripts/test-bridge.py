@@ -90,6 +90,19 @@ with tempfile.TemporaryDirectory(prefix="bnet-bridge-test-") as temporary:
         exchange_network("BNET-SC2-1\nprobe-account\n12345\nEU\nenUS\n", "ticket-ready\nexit:87\n")
         exchange_network("BNET-SC2-1\nprobe-account\n99999\nEU\nenUS\n", "exit:4\n")
         exchange_network("BNET-SC2-1\nclear\n", "cleared\nexit:87\n")
+        retail = Path(temporary) / "Warcraft III" / "_retail_" / "x86_64"
+        retail.mkdir(parents=True)
+        shutil.copyfile(fixture, retail / "Warcraft III.exe")
+        root_w3 = "Z:" + str(retail.parent.parent).replace("/", "\\")
+        w3 = "BNET-GAME-1\nW3\n"
+        resume = f"{w3}resume\n{root_w3}\n\n"
+        exchange(resume, 4, "")
+        exchange(f"{w3}write\n{token}\nEU\nenUS\n\n", 87, "stored\n")
+        exchange(resume, 48, "started\n")
+        exchange(resume.rstrip("\n") + "\nborderless\n", 49, "started\n")
+        exchange(resume.rstrip("\n") + "\nborderless -other\n", 2, "")
+        exchange(w3 + "clear\n", 87, "cleared\n")
+        print("PASS: Warcraft III executable, working directory and launch argument")
         print("PASS: correct game cwd/dataDir, propagated exit 47, DPAPI, launch gate, and loopback transport")
     finally:
         if server:

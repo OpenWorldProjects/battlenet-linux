@@ -26,6 +26,7 @@ pub struct Game {
     pub umu: String,
     pub proton: String,
     pub auto_update: bool,
+    pub warcraft_borderless: bool,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -42,6 +43,7 @@ impl Default for Game {
             umu: String::new(),
             proton: String::new(),
             auto_update: true,
+            warcraft_borderless: true,
         }
     }
 }
@@ -486,11 +488,21 @@ fn run_login_start(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = if let Some(start) = start {
-        chat_login_output(cmd, start, cancelled)?
-    } else {
-        cmd.output()
-            .map_err(|_| "Could not open Battle.net sign-in")?
+    let timeout = if check_session { Duration::from_secs(30) } else { Duration::from_secs(300) };
+    let output = match login_output(cmd, start, cancelled, timeout) {
+        Ok(output) => output,
+        Err(error) => {
+            let mut log = private_file("login-status.log")?;
+            let outcome = if error.contains("timed out") {
+                "timeout"
+            } else if error.contains("cancelled") {
+                "cancelled"
+            } else {
+                "helper_failed"
+            };
+            let _ = writeln!(log, "phase={outcome}");
+            return Err(error);
+        }
     };
     let bytes = Zeroizing::new(output.stdout);
     let stderr = Zeroizing::new(output.stderr);
@@ -543,26 +555,26 @@ fn run_login_start(
     }
     Ok(bytes)
 }
-fn chat_login_output(
+fn login_output(
     mut command: Command,
-    start: &str,
+    start: Option<&str>,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    timeout: Duration,
 ) -> Result<std::process::Output, String> {
     let is_cancelled =
         || cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     if is_cancelled() {
         return Err("Sign-in cancelled.".into());
     }
-    let mut child = command.spawn().map_err(|_| "Could not open chat sign-in")?;
-    let write = child
-        .stdin
-        .take()
-        .ok_or("Missing chat sign-in input")?
-        .write_all(start.as_bytes());
-    if write.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("Could not initialize chat sign-in".into());
+    let mut child = command.spawn().map_err(|_| "Could not start Battle.net sign-in.")?;
+    let deadline = Instant::now() + timeout;
+    if let Some(start) = start {
+        let write = child.stdin.take().ok_or("Missing chat sign-in input")?.write_all(start.as_bytes());
+        if write.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Could not initialize chat sign-in".into());
+        }
     }
     let stdout = child.stdout.take().ok_or("Missing sign-in output")?;
     let stderr = child.stderr.take().ok_or("Missing sign-in diagnostics")?;
@@ -575,10 +587,14 @@ fn chat_login_output(
     let output = std::thread::spawn(move || collect(stdout, 16384));
     let diagnostics = std::thread::spawn(move || collect(stderr, 65536));
     let status = loop {
-        if is_cancelled() {
+        if is_cancelled() || Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Sign-in cancelled.".into());
+            return Err(if is_cancelled() {
+                "Sign-in cancelled.".into()
+            } else {
+                "Battle.net sign-in timed out. Retry from the account menu.".into()
+            });
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -688,12 +704,16 @@ fn authorization_stamp(game: &Game, account: &Account) -> Result<PathBuf, String
     );
     Ok(session_dir()?.join(format!("authorization-{:x}", md5::compute(identity))))
 }
+#[cfg(test)]
 fn authorization_recent(path: &Path) -> bool {
+    authorization_recent_within(path, Duration::from_secs(24 * 3600))
+}
+fn authorization_recent_within(path: &Path, max_age: Duration) -> bool {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|time| time.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(24 * 3600))
+        .is_some_and(|age| age < max_age)
 }
 pub fn authorize_game(game: &Game, account: &Account, helper: &Path) -> Result<(), String> {
     if matches!(game.product_code.as_str(), "W1R" | "W2R") {
@@ -708,7 +728,13 @@ pub fn authorize_game(game: &Game, account: &Account, helper: &Path) -> Result<(
         "probe-account\n{}\n{}\n{}",
         account.account_id, game.region, game.locale
     );
-    if authorization_recent(&authorization_stamp(game, account)?)
+    // Warcraft III's ClientSdk validates a short-lived ST web token directly.
+    let max_age = if game.product_code == "W3" {
+        Duration::from_secs(5 * 60)
+    } else {
+        Duration::from_secs(24 * 3600)
+    };
+    if authorization_recent_within(&authorization_stamp(game, account)?, max_age)
         && exchange(game, &mode, None).is_ok()
     {
         return Ok(());
@@ -905,19 +931,33 @@ pub fn game_running(game: &Game) -> bool {
             .is_ok_and(|cwd| cwd == support || cwd.starts_with(&root))
     })
 }
+fn startup_error(code: Option<i32>) -> String {
+    match code {
+        Some(4) => "Game authorization failed. Refresh authorization in Game settings.".into(),
+        Some(6) => "The game executable or switcher failed to start. Check the installation folder in Game settings.".into(),
+        Some(3) => "Cannot access the Wine registry. Check the prefix in Game settings.".into(),
+        Some(code) => format!("Game startup failed (exit code {code}). Open Details for the runtime log."),
+        None => "The runtime stopped before confirming startup. Open Details for the runtime log.".into(),
+    }
+}
+
 pub fn launch(game: &Game) -> Result<Child, String> {
     crate::patcher::recover_installation(game)?;
     if game_running(game) {
         return Err(format!("{} is already running.", game.name));
     }
-    if !matches!(game.product_code.as_str(), "W1R" | "W2R") {
-        probe(game)?;
-    }
+    // The bridge validates the ticket during resume, immediately before CreateProcessW.
+    // A separate probe would start a second Wine/Proton session for the same check.
     let root = install_root(game)?;
     let windows_root = format!("Z:{}", root.to_string_lossy().replace('/', "\\"));
     // SC2's switcher supplies startup setup required by current builds.
     // The bridge follows its SC2 child, so switcher exit 0 is not game closure.
-    let payload = format!("{}\nresume\n{windows_root}\n\n", bridge_header(game)?);
+    let display = if game.product_code == "W3" && game.warcraft_borderless {
+        "borderless"
+    } else {
+        ""
+    };
+    let payload = format!("{}\nresume\n{windows_root}\n{display}\n", bridge_header(game)?);
     let (mut child, network) = spawn_bridge(game, &payload, "last-launch.log")?;
     if let Some(stream) = network {
         use std::io::BufRead;
@@ -928,10 +968,17 @@ pub fn launch(game: &Game) -> Result<Child, String> {
         }
         let _ = child.kill();
         let _ = child.wait();
-        return Err(
-            "The game launcher did not start the game. Open Launch details for the runtime log."
-                .into(),
-        );
+        if result.is_err() {
+            return Err(
+                "Lost contact with Proton during startup. Open Details for the runtime log.".into(),
+            );
+        }
+        return Err(startup_error(
+            response
+                .trim()
+                .strip_prefix("exit:")
+                .and_then(|code| code.parse().ok()),
+        ));
     }
     let deadline = Instant::now() + Duration::from_secs(50);
     loop {
@@ -939,11 +986,8 @@ pub fn launch(game: &Game) -> Result<Child, String> {
         if text.starts_with("started\n") {
             return Ok(child);
         }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return Err(
-                "The game launcher could not start the game. Open Launch details for the runtime log."
-                    .into(),
-            );
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Err(startup_error(status.code()));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -956,6 +1000,20 @@ pub fn launch(game: &Game) -> Result<Child, String> {
 pub fn record_game_exit(game: &Game, status: std::process::ExitStatus) {
     if let Ok(mut file) = File::options().append(true).open(game_log_path(game)) {
         let _ = writeln!(file, "Game runtime finished: {status}");
+    }
+}
+pub fn record_patch_log(game: &Game, message: &str) {
+    let path = game_log_path(game);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = File::options()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    {
+        let _ = writeln!(file, "Patch/install: {message}");
     }
 }
 pub fn log_path() -> PathBuf {
@@ -977,10 +1035,73 @@ pub fn game_log_path(game: &Game) -> PathBuf {
         .join(slug)
         .join("last-launch.log")
 }
+// Only surface known startup events. Game logs may also contain account or chat data.
+fn warcraft_events(log: &str) -> String {
+    let mut summary = String::new();
+    for event in [
+        "GameMain Started",
+        "Opening mod - War3.w3mod",
+        "LoginDoorClose called",
+        "Activating WebUI",
+        "GameMain Ended",
+    ] {
+        if let Some(line) = log.lines().find(|line| line.ends_with(event)) {
+            let time = line.split_whitespace().nth(1).unwrap_or("");
+            if time.len() == 12
+                && time
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b":.".contains(&b))
+            {
+                summary.push_str(&format!("{time}  {event}\n"));
+            }
+        }
+    }
+    summary
+}
+
+fn warcraft_log(game: &Game) -> Option<String> {
+    let users = Path::new(&game.prefix).join("drive_c/users");
+    let path = fs::read_dir(users)
+        .ok()?
+        .flatten()
+        .map(|user| user.path().join("Documents/Warcraft III/Logs/War3Log.txt"))
+        .filter(|path| path.is_file())
+        .max_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok())?;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(512 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let events = warcraft_events(&String::from_utf8_lossy(&bytes));
+    (!events.is_empty()).then_some(events)
+}
+
+#[test]
+fn warcraft_summary_only_includes_known_events() {
+    let log = "12/22 20:39:01.525  GameMain Started\r\nprivate data\n12/22 20:39:48.769  Activating WebUI\n12/22 20:39:48.780  Activating WebUI\n";
+    assert_eq!(
+        warcraft_events(log),
+        "20:39:01.525  GameMain Started\n20:39:48.769  Activating WebUI\n"
+    );
+}
+
 pub fn read_log(game: &Game) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut result = String::new();
-    for name in ["last-launch.log", "runtime.log", "login-status.log"] {
+    if game.product_code == "W3" {
+        if let Some(events) = warcraft_log(game) {
+            result.push_str(&format!(
+                "Last War3Log.txt in this prefix (may be from an earlier launch)\n{events}\n"
+            ));
+        }
+    }
+    for name in [
+        "last-launch.log",
+        "runtime.log",
+        "login-runtime.log",
+        "login-status.log",
+    ] {
         let path = if name == "login-status.log" {
             log_path().with_file_name(name)
         } else {
@@ -1168,6 +1289,16 @@ mod session_tests {
 mod login_lifetime_tests {
     use super::*;
     #[test]
+    fn unresponsive_game_login_is_reaped_and_returns_an_actionable_error() {
+        let mut command = Command::new("sleep");
+        command.arg("60").stdout(Stdio::piped()).stderr(Stdio::piped());
+        let started = Instant::now();
+        let result = login_output(command, None, None, Duration::from_millis(100));
+        assert!(matches!(result, Err(error) if error.contains("timed out")));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
     fn cancelled_connection_stops_its_login_child() {
         use std::sync::{
             Arc,
@@ -1186,7 +1317,7 @@ mod login_lifetime_tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let started = Instant::now();
-        let result = chat_login_output(command, "synthetic input", Some(&cancelled));
+        let result = login_output(command, Some("synthetic input"), Some(&cancelled), Duration::from_secs(10));
         signal.join().unwrap();
         assert!(matches!(result,Err(error) if error=="Sign-in cancelled."));
         assert!(started.elapsed() < Duration::from_secs(3));
